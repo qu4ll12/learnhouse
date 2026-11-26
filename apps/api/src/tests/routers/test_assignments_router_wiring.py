@@ -124,6 +124,12 @@ _CASES = [
         {"status": "valid"}, ["task_x", "2x+6=10", "2x=4", _USER, _DB], {},
     ),
     (
+        "post", "/assignment_x/tasks/stack_preview", "preview_stack_equation",
+        {"equation": "x^2-5*x+6=0"},
+        {"status": "ok", "reason": None, "solution": "[x = 2] or [x = 3]"},
+        ["assignment_x", "x^2-5*x+6=0", _USER, _DB], {},
+    ),
+    (
         "post", "/assignment_x/tasks/task_x/ref_file",
         "put_assignment_task_reference_file", None,
         {"ok": "ref"}, [_DB, "task_x", _USER, None], {},

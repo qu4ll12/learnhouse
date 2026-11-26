@@ -67,13 +67,16 @@ from src.services.courses.activities.math_steps import (
 from src.services.courses.activities.math_steps.stack_v1 import (
     MAX_STACK_LINE_CHARS,
     StackCheck,
+    STACK_VERSION,
     StackConfigurationError,
     StackTechnicalError,
     StackStudentInputError,
     check_stack_step as check_stack_v1_step,
     grade_stack_steps,
     public_stack_check,
+    solve_stack_equation,
     validate_math_steps_task_config,
+    validate_stack_equation,
     validate_stack_submission,
 )
 from src.security.rbac import (
@@ -954,7 +957,7 @@ async def _server_verified_task_grade(task, task_submission):
 
     if task.assignment_type == AssignmentTaskTypeEnum.MATH_STEPS:
         try:
-            coefficients = validate_math_steps_task_config(
+            is_stack = validate_math_steps_task_config(
                 AssignmentTaskTypeEnum.MATH_STEPS, contents
             )
         except StackConfigurationError:
@@ -963,12 +966,12 @@ async def _server_verified_task_grade(task, task_submission):
                 getattr(task, "assignment_task_uuid", "?"),
             )
             return None
-        if coefficients is None:
+        if not is_stack:
             passed = steps_completed(contents.get("equation"), submission_data.get("steps"))
             return task_max if passed else 0
         try:
             steps = submission_data.get("steps") if isinstance(submission_data, dict) else None
-            result = await grade_stack_steps(contents["equation"], coefficients, steps)
+            result = await grade_stack_steps(contents["equation"], steps)
         except StackTechnicalError:
             logger.warning(
                 "STACK grading unavailable for MATH_STEPS task %s",
@@ -1664,22 +1667,47 @@ async def delete_assignment_from_activity_uuid(
 ## > Assignments Tasks CRUD
 
 
-def _validate_math_steps_config(assignment_type, contents, stored_contents=None) -> None:
-    """400 on a bad MATH_STEPS config. A linear (v1) equation is only checked when
-    it is new or changed, so legacy stored equations stay editable."""
+def _stack_config_error(code: str, message: str, params: dict | None = None) -> HTTPException:
+    """400 whose `code`/`params` the teacher UI translates; `message` is for API clients."""
+    return HTTPException(status_code=400, detail={
+        "code": code,
+        "message": f"Invalid MATH_STEPS checker configuration: {message}",
+        "params": params or {},
+    })
+
+
+async def _validate_math_steps_config(assignment_type, contents, stored_contents=None) -> None:
+    """400 on a bad MATH_STEPS config. A STACK or linear (v1) equation is only
+    solved/checked when it is new or changed, so stored equations stay editable
+    (and editable while STACK is down)."""
     try:
-        coefficients = validate_math_steps_task_config(assignment_type, contents)
+        is_stack = validate_math_steps_task_config(assignment_type, contents)
     except StackConfigurationError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid MATH_STEPS checker configuration: {exc}",
-        ) from None
-    if coefficients is not None and not (os.getenv("STACK_API_URL") or "").strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid MATH_STEPS checker configuration: STACK is not configured on this server",
+        raise _stack_config_error(exc.code, str(exc), exc.params) from None
+    if is_stack:
+        if not (os.getenv("STACK_API_URL") or "").strip():
+            raise _stack_config_error(
+                "stack_not_configured", "STACK is not configured on this server"
+            )
+        stored = (
+            stored_contents.get("equation")
+            if isinstance(stored_contents, dict)
+            and stored_contents.get("checker_version") == STACK_VERSION
+            else None
         )
-    if coefficients is not None or getattr(assignment_type, "value", assignment_type) != "MATH_STEPS":
+        if contents["equation"] == stored:
+            return
+        try:
+            solved = await solve_stack_equation(contents["equation"])
+        except StackTechnicalError:
+            raise HTTPException(
+                status_code=503,
+                detail="The STACK checker is unavailable, so the equation could not be verified. Please try again later.",
+            ) from None
+        if solved.status in ("invalid", "no_real_solution"):
+            raise _stack_config_error(solved.reason, solved.message)
+        return
+    if getattr(assignment_type, "value", assignment_type) != "MATH_STEPS":
         return
     equation = contents.get("equation") if isinstance(contents, dict) else None
     stored = (
@@ -1724,7 +1752,7 @@ async def create_assignment_task(
     # RBAC check
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.CREATE)
 
-    _validate_math_steps_config(
+    await _validate_math_steps_config(
         assignment_task_object.assignment_type, assignment_task_object.contents
     )
 
@@ -1864,12 +1892,12 @@ async def check_math_step(
         raise HTTPException(status_code=400, detail="Not a MATH_STEPS task")
     contents = task.contents if isinstance(task.contents, dict) else {}
     try:
-        coefficients = validate_math_steps_task_config(task.assignment_type, contents)
+        is_stack = validate_math_steps_task_config(task.assignment_type, contents)
     except StackConfigurationError:
         logger.error("Invalid persisted MATH_STEPS checker config for task %s", assignment_task_uuid)
         return public_stack_check(StackCheck("check_failed"))
 
-    if coefficients is None:
+    if not is_stack:
         if len(previous) > MAX_STACK_LINE_CHARS:
             raise HTTPException(
                 status_code=422,
@@ -1891,13 +1919,47 @@ async def check_math_step(
             headers={"Retry-After": str(retry_after)},
         )
     try:
-        result = await check_stack_v1_step(
-            contents["equation"], coefficients, previous, current
-        )
+        result = await check_stack_v1_step(contents["equation"], previous, current)
     except (StackConfigurationError, StackTechnicalError):
         logger.warning("STACK check unavailable for MATH_STEPS task %s", assignment_task_uuid)
         return public_stack_check(StackCheck("check_failed"))
     return public_stack_check(result)
+
+
+async def preview_stack_equation(
+    request: Request,
+    assignment_uuid: str,
+    equation: str,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    db_session: AsyncSession,
+):
+    """Teacher-only check of a free-form STACK equation before it is saved."""
+    assignment = (await db_session.execute(
+        select(Assignment).where(Assignment.assignment_uuid == assignment_uuid)
+    )).scalars().first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    course = (await db_session.execute(
+        select(Course).where(Course.id == assignment.course_id)
+    )).scalars().first()
+    if not course:
+        raise HTTPException(status_code=404, detail="Course not found")
+    # Same permission as editing a task of this assignment.
+    await authorize_assignment_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.UPDATE
+    )
+    try:
+        validate_stack_equation(equation)
+    except StackConfigurationError as exc:
+        return {"status": "invalid", "reason": exc.code, "message": str(exc),
+                "params": exc.params, "solution": None}
+    try:
+        solved = await solve_stack_equation(equation)
+    except StackTechnicalError as exc:
+        return {"status": "check_failed", "reason": "checker_unavailable", "message": str(exc),
+                "params": {}, "solution": None}
+    return {"status": solved.status, "reason": solved.reason, "message": solved.message,
+            "params": {}, "solution": solved.solution}
 
 
 async def read_assignment_task(
@@ -2172,7 +2234,24 @@ async def update_assignment_task(
         if assignment_task_object.contents is not None
         else assignment_task.contents
     )
-    _validate_math_steps_config(merged_type, merged_contents, assignment_task.contents)
+    # Saved steps were checked against the old equation; re-grading them is a
+    # STACK call per learner, so the equation is frozen once any work exists.
+    stored_contents = assignment_task.contents if isinstance(assignment_task.contents, dict) else {}
+    if (
+        getattr(merged_type, "value", merged_type) == "MATH_STEPS"
+        and isinstance(merged_contents, dict)
+        and any(merged_contents.get(k) != stored_contents.get(k) for k in ("equation", "checker_version"))
+        and (await db_session.execute(
+            select(AssignmentTaskSubmission.id)
+            .where(AssignmentTaskSubmission.assignment_task_id == assignment_task.id)
+            .limit(1)
+        )).first()
+    ):
+        raise _stack_config_error(
+            "equation_locked",
+            "the equation cannot change after learners have saved work for this task",
+        )
+    await _validate_math_steps_config(merged_type, merged_contents, assignment_task.contents)
 
     # A change to how a task is scored (its type, its answer key/definition, or
     # its max points) invalidates the grades already stored for it. The delete
@@ -2625,11 +2704,11 @@ async def handle_assignment_task_submission(
         and assignment_task_submission_object.task_submission is not None
     ):
         try:
-            coefficients = validate_math_steps_task_config(
+            is_stack = validate_math_steps_task_config(
                 assignment_task.assignment_type,
                 assignment_task.contents if isinstance(assignment_task.contents, dict) else {},
             )
-            if coefficients is not None:
+            if is_stack:
                 validate_stack_submission(
                     assignment_task.contents,
                     assignment_task_submission_object.task_submission,

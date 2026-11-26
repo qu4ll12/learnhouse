@@ -1,19 +1,21 @@
-"""Small, opt-in STACK REST adapter for bounded quadratic MATH_STEPS tasks.
+"""Small, opt-in STACK REST adapter for free-form equation MATH_STEPS tasks.
 
 Set ``STACK_API_URL`` to the trusted STACK REST ``/grade`` endpoint.
 """
 
 import asyncio
 from dataclasses import dataclass
-from fractions import Fraction
 import httpx
-import math
 import os
+import re
 from typing import Literal
 
 
 STACK_VERSION = "stack_v1"
-MAX_STACK_COEFFICIENT = 1000
+MAX_STACK_EQUATION_CHARS = 200
+MAX_STACK_NUMBER_DIGITS = 6
+MAX_STACK_EXPONENT = 10
+MAX_STACK_POWERS = 6  # bounds nested powers like ((9^10)^10)^10; shortcut: a count, not a size analysis
 MAX_STACK_LINE_CHARS = 1024
 MAX_STACK_STEPS = 50
 MAX_STACK_ANSWER_CHARS = 10_240
@@ -37,7 +39,13 @@ _LINE_SEPARATORS = ("\r", "\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2
 
 
 class StackConfigurationError(ValueError):
-    """The persisted teacher-authored STACK pilot config is not supported."""
+    """The persisted teacher-authored STACK pilot config is not supported.
+
+    `code` and `params` let the teacher UI show the message in its own language."""
+
+    def __init__(self, message: str, code: str = "invalid_config", **params):
+        super().__init__(message)
+        self.code, self.params = code, params
 
 
 class StackStudentInputError(ValueError):
@@ -54,59 +62,142 @@ class StackCheck:
     terminal: bool = False
 
 
-def _coefficients(values) -> tuple[int, int, int]:
-    if (
-        not isinstance(values, (list, tuple))
-        or len(values) != 3
-        or any(type(value) is not int or abs(value) > MAX_STACK_COEFFICIENT for value in values)
-    ):
-        raise StackConfigurationError("STACK coefficients must be three bounded integers")
-    a, b, c = values
-    if a == 0:
-        raise StackConfigurationError("STACK pilot tasks must be quadratic")
-    return a, b, c
+_TOKEN = re.compile(r"[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*|<=|>=|[=<>+\-*/^()]")
+_RELATIONS = ("=", "<", ">", "<=", ">=")
 
 
-def quadratic_equation(coefficients) -> str:
-    """Return a canonical Maxima equation built only from bounded integers."""
-    a, b, c = _coefficients(coefficients)
-    terms = []
-    for coefficient, variable in ((a, "x^2"), (b, "x"), (c, "")):
-        if not coefficient:
-            continue
-        sign = "-" if coefficient < 0 else "+"
-        magnitude = abs(coefficient)
-        term = (
-            variable
-            if variable and magnitude == 1
-            else f"{magnitude}*{variable}"
-            if variable
-            else str(magnitude)
+def validate_stack_equation(equation) -> None:
+    """Allowlist for the teacher's problem, the only teacher text that reaches STACK.
+
+    Raises StackConfigurationError with a short reason for the teacher."""
+    if not isinstance(equation, str) or not equation.strip():
+        raise StackConfigurationError("The equation is empty", "empty")
+    if len(equation) > MAX_STACK_EQUATION_CHARS:
+        raise StackConfigurationError(
+            f"The equation is longer than {MAX_STACK_EQUATION_CHARS} characters",
+            "too_long", max=MAX_STACK_EQUATION_CHARS,
         )
-        if not terms:
-            terms.append(("-" if coefficient < 0 else "") + term)
-        else:
-            terms.append(sign + term)
-    return "".join(terms) + "=0"
+    tokens, pos = [], 0
+    while pos < len(equation):
+        if equation[pos] == " ":
+            pos += 1
+            continue
+        match = _TOKEN.match(equation, pos)
+        if not match:
+            token = repr(equation[pos])
+            raise StackConfigurationError(
+                f"The character {token} is not allowed", "char_not_allowed", token=token
+            )
+        tokens.append(match.group())
+        pos = match.end()
+
+    after_operand = False  # the previous token ended an operand
+    exponent_next = after_exponent = False
+    function = None  # sqrt/abs waiting for its "("
+    frames = []  # per open parenthesis: [is_sqrt, contains a variable]
+    clause_relations = variables = powers = 0
+    previous = None
+    star = ("Write * between factors, for example 2*x instead of 2x", "implicit_multiplication")
+    for token in tokens:
+        chained, after_exponent = after_exponent, False
+        if exponent_next:
+            if not token.isdigit() or int(token) > MAX_STACK_EXPONENT:
+                raise StackConfigurationError(
+                    f"An exponent must be a whole number from 0 to {MAX_STACK_EXPONENT}",
+                    "exponent", max=MAX_STACK_EXPONENT,
+                )
+            exponent_next, after_exponent, after_operand = False, True, True
+        elif function:
+            if token != "(":
+                raise StackConfigurationError(
+                    f"{function} must be followed by (", "function_paren", name=function
+                )
+            frames.append([function == "sqrt", False])
+            function, after_operand = None, False
+        elif token[0] in "0123456789":
+            if after_operand:
+                raise StackConfigurationError(*star)
+            integer, _, fraction = token.partition(".")
+            if max(len(integer), len(fraction)) > MAX_STACK_NUMBER_DIGITS:
+                raise StackConfigurationError(
+                    f"Numbers may have at most {MAX_STACK_NUMBER_DIGITS} digits",
+                    "number_too_long", max=MAX_STACK_NUMBER_DIGITS,
+                )
+            if previous == "/" and float(token) == 0:
+                raise StackConfigurationError("Division by zero", "division_by_zero")
+            after_operand = True
+        elif token in ("x", "y"):
+            if after_operand:
+                raise StackConfigurationError(*star)
+            for frame in frames:
+                frame[1] = True
+            variables += 1
+            after_operand = True
+        elif token in ("sqrt", "abs"):
+            if after_operand:
+                raise StackConfigurationError(*star)
+            function = token
+        elif token in ("and", "or"):
+            if not after_operand or frames or clause_relations != 1:
+                raise StackConfigurationError(
+                    f"Use {token} only between complete relations such as x+y=3 {token} x-y=1",
+                    "connective", token=token,
+                )
+            clause_relations, after_operand = 0, False
+        elif token[0].isalpha() or token[0] == "_":
+            name = repr(token[:20])
+            raise StackConfigurationError(
+                f"The name {name} is not allowed; use only x and y and write * for multiplication",
+                "name_not_allowed", token=name,
+            )
+        elif token == "(":
+            if after_operand:
+                raise StackConfigurationError(*star)
+            frames.append([False, False])
+        elif token == ")":
+            if not after_operand or not frames:
+                raise StackConfigurationError("Parentheses are not balanced", "parentheses")
+            if frames.pop() == [True, True]:
+                raise StackConfigurationError(
+                    "Square roots of an expression with a variable are not supported",
+                    "sqrt_variable",
+                )
+        elif token in _RELATIONS:
+            if not after_operand or frames or clause_relations:
+                raise StackConfigurationError(
+                    "Each part needs exactly one relation (=, <, >, <=, >=) outside parentheses",
+                    "relation",
+                )
+            clause_relations, after_operand = 1, False
+        elif token == "-":
+            after_operand = False  # binary or unary minus
+        elif not after_operand:
+            raise StackConfigurationError(
+                f"Unexpected {token!r}", "unexpected", token=repr(token)
+            )
+        elif token == "^":
+            powers += 1
+            if chained or powers > MAX_STACK_POWERS:
+                raise StackConfigurationError(
+                    "Chained or too many powers are not supported", "powers"
+                )
+            exponent_next, after_operand = True, False
+        else:  # + * /
+            after_operand = False
+        previous = token
+    if function or exponent_next or frames:
+        raise StackConfigurationError(
+            "Parentheses are not balanced or the equation is incomplete", "incomplete"
+        )
+    if not after_operand or clause_relations != 1:
+        raise StackConfigurationError(
+            "Each part needs exactly one relation and complete sides", "relation"
+        )
+    if not variables:
+        raise StackConfigurationError("The equation must contain x or y", "no_variable")
 
 
-def quadratic_roots(coefficients) -> tuple[Fraction, ...]:
-    """Return exact rational roots for a real, rational-root quadratic."""
-    a, b, c = _coefficients(coefficients)
-    discriminant = b * b - 4 * a * c
-    if discriminant < 0:
-        raise StackConfigurationError("STACK pilot tasks must have real roots")
-    square_root = math.isqrt(discriminant)
-    if square_root * square_root != discriminant:
-        raise StackConfigurationError("STACK pilot tasks must have exact rational roots")
-    roots = {
-        Fraction(-b - square_root, 2 * a),
-        Fraction(-b + square_root, 2 * a),
-    }
-    return tuple(sorted(roots))
-
-
-def validate_stack_task_contents(contents) -> tuple[int, int, int]:
+def validate_stack_task_contents(contents) -> None:
     """Validate the complete persisted pilot definition before every use."""
     if not isinstance(contents, dict) or contents.get("checker_version") != STACK_VERSION:
         raise StackConfigurationError("Missing STACK pilot version")
@@ -122,38 +213,25 @@ def validate_stack_task_contents(contents) -> tuple[int, int, int]:
         )
     ):
         raise StackConfigurationError("STACK definitions and gold answers are generated internally")
-    coefficients = _coefficients(contents.get("stack_coefficients"))
-    roots = quadratic_roots(coefficients)
-    equation = contents.get("equation")
-    if (
-        not isinstance(equation, str)
-        or not equation
-        or len(equation) > MAX_STACK_LINE_CHARS
-        or any(separator in equation for separator in _LINE_SEPARATORS)
-        or equation.replace(" ", "") != quadratic_equation(coefficients)
-    ):
-        raise StackConfigurationError(
-            "The learner-facing equation must match the configured quadratic"
-        )
-    if not roots:
-        raise StackConfigurationError("STACK pilot tasks need at least one real root")
-    return coefficients
+    # Legacy rows may still carry stack_coefficients; the stored equation is all that is used.
+    validate_stack_equation(contents.get("equation"))
 
 
-def validate_math_steps_task_config(assignment_type, contents) -> tuple[int, int, int] | None:
-    """Validate create/update data while leaving unconfigured legacy tasks alone."""
+def validate_math_steps_task_config(assignment_type, contents) -> bool:
+    """Validate create/update data; True for a STACK task, False for a legacy linear one."""
     if getattr(assignment_type, "value", assignment_type) != "MATH_STEPS":
-        return None
+        return False
     if not isinstance(contents, dict):
-        return None
+        return False
     version = contents.get("checker_version")
     if version is None:
         if any(key.startswith("stack_") for key in contents):
             raise StackConfigurationError("STACK fields require checker_version")
-        return None
+        return False
     if version != STACK_VERSION:
         raise StackConfigurationError("Unknown MATH_STEPS checker version")
-    return validate_stack_task_contents(contents)
+    validate_stack_task_contents(contents)
+    return True
 
 
 def _validate_line(line, *, problem: bool = False) -> str:
@@ -167,14 +245,6 @@ def _validate_line(line, *, problem: bool = False) -> str:
         error = StackConfigurationError if problem else StackStudentInputError
         raise error("Each STACK answer must be one non-empty bounded line")
     return line
-
-
-def _validate_stack_problem(problem: str, coefficients) -> str:
-    _coefficients(coefficients)
-    problem = _validate_line(problem, problem=True)
-    if problem.replace(" ", "") != quadratic_equation(coefficients):
-        raise StackConfigurationError("The STACK problem does not match its coefficients")
-    return problem
 
 
 def _validate_step_lines(problem: str, steps, *, allow_empty: bool = False) -> tuple[str, ...]:
@@ -207,21 +277,43 @@ def validate_stack_submission(contents, submission) -> tuple[str, ...]:
     )
 
 
-def _teacher_solution(coefficients) -> str:
-    roots = quadratic_roots(coefficients)
-    answers = [f"x={root.numerator}" if root.denominator == 1 else f"x={root}" for root in roots]
-    return " nounor ".join(answers)
+# Solved-form predicate: `ok` is true when the last line is a tree of nounor/nounand whose
+# leaves are `variable REL real constant`. STACK rejects self-recursive functions, so the
+# and/or tree is flattened with subst. No single quotes: it sits in a YAML single-quoted string.
+_SOLVED_FORM = (
+    "vs:listofvars(first(ta)); lo:[op(p nounor q),op(p nounand q)]; "
+    "rc(e):=is(listofvars(e)=[]) and freeof(%i,e) and is(ev(imagpart(rectform(e)),simp)=0); "
+    'leaf(e):=not atom(e) and member(op(e),["=","<",">","<=",">="]) and '
+    '((member(lhs(e),vs) and rc(rhs(e))) or (op(e)#"=" and member(rhs(e),vs) and rc(lhs(e)))); '
+    'sa:last(ans1); L:flatten([subst("[",lo[2],subst("[",lo[1],sa))]); ok:every(leaf,L);'
+)
 
 
-def _question_definition(coefficients) -> str:
-    equation = quadratic_equation(coefficients)
-    solution = _teacher_solution(coefficients)
-    # This fixed YAML is the only definition sent to STACK. Student text is
-    # placed solely in answers. Both equation and exact roots come from the
-    # validated integer triple, never from arbitrary author strings.
+def _stack_expression(problem: str) -> str:
+    # Students cannot type nounand/nounor, so only the answer key spells them out.
+    return re.sub(r"\bor\b", "nounor", re.sub(r"\band\b", "nounand", problem))
+
+
+def _solve_statements(problem: str) -> str:
+    """Maxima assignments that solve the (or-free) problem into `sol`, read back via feedback."""
+    equations = "[" + ",".join(part.strip() for part in re.split(r"\band\b", problem)) + "]"
+    unknowns = "[" + ",".join(v for v in "xy" if re.search(rf"\b{v}\b", problem)) + "]"
+    return (
+        f" sol1:ev(fourier_elim({equations},{unknowns}),simp);"
+        f" sol:if is(sol1=ev({equations},simp)) then ev(solve({equations},{unknowns}),simp) else sol1;"
+    )
+
+
+def _question_definition(problem: str, *, solve: bool = False) -> str:
+    # This fixed YAML is the only definition sent to STACK. Student text is placed
+    # solely in answers; the teacher's problem passed the validate_stack_equation
+    # allowlist, so it cannot add statements, quotes or YAML structure.
+    solving = ""
+    if solve:  # the preview reads Maxima's solution back through the node feedback
+        solving = "        truefeedback: 'SOL={#sol#}@@'\n        falsefeedback: 'SOL={#sol#}@@'\n"
     return f"""name: LearnHouse MATH_STEPS pilot
 questiontext: '[[input:ans1]] [[validation:ans1]]'
-questionvariables: 'ta:[{equation},{solution}];'
+questionvariables: 'ta:[{_stack_expression(problem)}];{_solve_statements(problem) if solve else ""}'
 questionsimplify: '0'
 assumereal: '1'
 specificfeedback: '[[feedback:prt1]]'
@@ -236,6 +328,7 @@ input:
 prt:
   - name: prt1
     autosimplify: '0'
+    feedbackvariables: '{_SOLVED_FORM}'
     node:
       - name: '0'
         answertest: EquivFirst
@@ -249,15 +342,15 @@ prt:
         trueanswernote: chain-valid
         falseanswernote: chain-invalid
       - name: '1'
-        answertest: EqualComAss
-        sans: last(ans1)
-        tans: last(ta)
-        quiet: '1'
+        answertest: AlgEquiv
+        sans: ok
+        tans: 'true'
+        quiet: '{"0" if solve else "1"}'
         truescore: '1'
         falsescore: '0'
         trueanswernote: final-answer
         falseanswernote: continue-working
-"""
+{solving}"""
 
 
 def _parse_grade_response(payload) -> StackCheck:
@@ -299,15 +392,15 @@ def _parse_grade_response(payload) -> StackCheck:
     return StackCheck("valid", terminal="final-answer" in final_notes)
 
 
-async def _grade_lines(
-    problem: str, coefficients, lines: tuple[str, ...], *, wait_for_slot: bool
-) -> StackCheck:
-    _validate_stack_problem(problem, coefficients)
+async def _post_stack(
+    problem: str, lines: tuple[str, ...], *, wait_for_slot: bool, solve: bool = False
+) -> dict:
+    validate_stack_equation(problem)
     url = (os.getenv("STACK_API_URL") or "").strip()
     if not url:
         raise StackTechnicalError("STACK endpoint is not configured")
     request_body = {
-        "questionDefinition": _question_definition(coefficients),
+        "questionDefinition": _question_definition(problem, solve=solve),
         "answers": {"ans1": "\n".join((problem, *lines))},
     }
     global _stack_slots
@@ -336,7 +429,71 @@ async def _grade_lines(
         raise StackTechnicalError("STACK request failed") from None
     finally:
         slots.release()
-    return _parse_grade_response(payload)
+    return payload
+
+
+async def _grade_lines(
+    problem: str, lines: tuple[str, ...], *, wait_for_slot: bool
+) -> StackCheck:
+    return _parse_grade_response(await _post_stack(problem, lines, wait_for_slot=wait_for_slot))
+
+
+@dataclass(frozen=True)
+class StackSolve:
+    status: Literal["ok", "no_real_solution", "unsolved", "invalid"]
+    reason: str | None = None  # a key of SOLVE_MESSAGES
+    solution: str | None = None
+
+    @property
+    def message(self) -> str | None:
+        return SOLVE_MESSAGES.get(self.reason)
+
+
+SOLVE_MESSAGES = {
+    "unreadable": "The checker cannot read this equation",
+    "already_solved": "The equation is already in solved form",
+    "unsolved": "The checker could not solve this equation automatically",
+    "identity": "The equation is true for every value (an identity)",
+    "no_real_solution": "The equation has no real solution",
+}
+
+
+def _solved_piece(piece: str) -> bool:
+    """One `var REL value` (either side) with the variable occurring exactly once."""
+    return len(re.findall(r"\b[xy]\b", piece)) == 1 and bool(
+        re.match(r"\s*[xy]\s*(?:<=|>=|=|<|>)", piece)
+        or re.search(r"(?:<=|>=|=|<|>)\s*[xy]\s*$", piece)
+    )
+
+
+async def solve_stack_equation(problem: str) -> StackSolve:
+    """Ask STACK/Maxima to solve a teacher problem so the teacher can check it.
+
+    Also reports a problem that is already in solved form. The ``or`` problems are
+    not solved (no solution shown), only checked for solved form."""
+    validate_stack_equation(problem)
+    solve = not re.search(r"\bor\b", problem)
+    payload = await _post_stack(problem, (), wait_for_slot=True, solve=solve)
+    check = _parse_grade_response(payload)
+    if check.status != "valid":
+        return StackSolve("invalid", "unreadable")
+    if check.terminal:
+        return StackSolve("invalid", "already_solved")
+    found = re.search(r"SOL=(.*?)@@", str((payload.get("prts") or {}).get("prt1", "")), re.DOTALL)
+    solution = found.group(1).strip() if found else None
+    unsolved = StackSolve("unsolved", "unsolved")
+    if not solution:
+        return unsolved
+    if solution == "universalset":
+        return StackSolve("invalid", "identity")
+    if solution in ("emptyset", "[]"):
+        return StackSolve("no_real_solution", "no_real_solution", solution)
+    pieces = [p for p in re.split(r",|\bor\b|\band\b|[\[\]{}]", solution) if p.strip()]
+    if not all(_solved_piece(piece) for piece in pieces):
+        return unsolved
+    if all("%i" in piece for piece in pieces):
+        return StackSolve("no_real_solution", "no_real_solution", solution)
+    return StackSolve("ok", None, solution)
 
 
 def _live_lines(problem: str, previous: str, current: str) -> tuple[str, ...]:
@@ -357,25 +514,20 @@ def _live_lines(problem: str, previous: str, current: str) -> tuple[str, ...]:
     return lines
 
 
-async def check_stack_step(
-    problem: str, coefficients, previous: str, current: str
-) -> StackCheck:
+async def check_stack_step(problem: str, previous: str, current: str) -> StackCheck:
     try:
         lines = _live_lines(problem, previous, current)
-        _validate_stack_problem(problem, coefficients)
     except StackStudentInputError:
         return StackCheck("unsupported")
-    result = await _grade_lines(problem, coefficients, lines, wait_for_slot=False)
-    return result
+    return await _grade_lines(problem, lines, wait_for_slot=False)
 
 
-async def grade_stack_steps(problem: str, coefficients, steps) -> StackCheck:
+async def grade_stack_steps(problem: str, steps) -> StackCheck:
     try:
         lines = _validate_step_lines(problem, steps)
-        _validate_stack_problem(problem, coefficients)
     except StackStudentInputError:
         return StackCheck("unsupported")
-    return await _grade_lines(problem, coefficients, lines, wait_for_slot=True)
+    return await _grade_lines(problem, lines, wait_for_slot=True)
 
 
 def public_stack_check(result: StackCheck) -> dict:

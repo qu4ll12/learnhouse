@@ -14,20 +14,20 @@ import {
   getAssignmentTaskSubmissionsMe,
   getAssignmentTaskSubmissionsUser,
   handleAssignmentTaskSubmission,
+  previewStackEquation,
   updateAssignmentTask,
 } from '@services/courses/assignments'
 import { SegmentedControl } from '@/design'
 import {
-  MAX_STACK_COEFFICIENT,
   STACK_VERSION,
-  hasRationalRoots,
-  quadraticEquation,
+  maximaToTex,
   restoredChecks,
   stackPrevious,
+  type StackPreview,
   type StepCheck,
 } from '@/lib/assignments/mathSteps'
 import { ArrowClockwise, ArrowCounterClockwise, CheckCircle, Question, WarningCircle, XCircle } from '@phosphor-icons/react'
-import React, { useEffect, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
@@ -35,13 +35,39 @@ import { queryKeys } from '@/lib/query/keys'
 import { applyManualGrade } from './applyManualGrade'
 
 // Step-by-step equation solving. Linear tasks use the MATHCDT checker; tasks
-// with checker_version stack_v1 (quadratic pilot) are checked by STACK, which
-// needs the whole chain. Each step is checked live (POST .../check_step); the
-// grade is all-or-nothing and re-computed server-side from the saved steps
-// (_server_verified_task_grade), so these live checks are feedback only.
+// with checker_version stack_v1 (free-form equation, pilot) are checked by
+// STACK, which needs the whole chain. Each step is checked live (POST
+// .../check_step); the grade is all-or-nothing and re-computed server-side from
+// the saved steps (_server_verified_task_grade), so these live checks are
+// feedback only.
 
 type MathStepsContents = { equation: string; explanation?: string; checker_version?: string }
-type Degree = 'linear' | 'quadratic'
+type Degree = 'linear' | 'stack'
+
+const InlineMath = lazy(() => {
+  import('katex/dist/katex.min.css')
+  return import('react-katex').then((m) => ({ default: m.InlineMath }))
+})
+
+// KaTeX for a Maxima string, falling back to the raw text it can't convert.
+function MaximaMath({ value }: { value: string }) {
+  const tex = maximaToTex(value)
+  const raw = <span className="font-mono">{value}</span>
+  if (tex === null) return raw
+  return (
+    <Suspense fallback={raw}>
+      <InlineMath math={tex} renderError={() => raw} />
+    </Suspense>
+  )
+}
+
+const PREVIEW_STYLE: Record<StackPreview['status'], string> = {
+  ok: 'text-emerald-700',
+  unsolved: 'text-amber-700',
+  no_real_solution: 'text-rose-600',
+  invalid: 'text-rose-600',
+  check_failed: 'text-neutral-600',
+}
 
 type TaskMathStepsObjectProps = {
   view: 'teacher' | 'student' | 'grading'
@@ -57,12 +83,6 @@ const STATUS_STYLE: Record<StepCheck['status'], { Icon: any; className: string }
   check_failed: { Icon: WarningCircle, className: 'text-neutral-500' },
 }
 
-function parseCoefficients(raw: string[]): [number, number, number] | null {
-  const values = raw.map((v) => (v.trim() === '' ? NaN : Number(v)))
-  const ok = values.every((v) => Number.isInteger(v) && Math.abs(v) <= MAX_STACK_COEFFICIENT) && values[0] !== 0
-  return ok ? (values as [number, number, number]) : null
-}
-
 function savedSteps(raw: any): string[] {
   const steps = raw?.task_submission?.steps
   return Array.isArray(steps) ? steps.filter((s: any) => typeof s === 'string') : []
@@ -71,6 +91,9 @@ function savedSteps(raw: any): string[] {
 function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskMathStepsObjectProps) {
   const { t } = useTranslation()
   const tk = (key: string) => t(`dashboard.assignments.editor.task_editor.math_steps.${key}`)
+  // A server reason code in the UI language; the server's English text if the code is unknown.
+  const reasonText = (code: string | null | undefined, params?: object, message?: string | null) =>
+    t(`dashboard.assignments.editor.task_editor.math_steps.reasons.${code}`, { ...params, defaultValue: message ?? code ?? '' })
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
   const assignmentTaskState = useAssignmentsTask() as any
@@ -90,7 +113,8 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
   const [contents, setContents] = useState<MathStepsContents>({ equation: '', explanation: '' })
   const [equationError, setEquationError] = useState<string | null>(null)
   const [degree, setDegree] = useState<Degree>('linear')
-  const [coefficients, setCoefficients] = useState<string[]>(['', '', ''])
+  const [preview, setPreview] = useState<StackPreview | null>(null)
+  const [previewing, setPreviewing] = useState(false)
   // The checker could not be reached (or the saved chain could not be re-checked).
   const [serviceError, setServiceError] = useState<'step' | 'restore' | null>(null)
   const [steps, setSteps] = useState<string[]>([])
@@ -101,6 +125,7 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
   // Once the learner edits, stop re-hydrating from the server (same guard as
   // the other task types) so a late response can't clobber their work.
   const interactedRef = React.useRef(false)
+  const fieldId = React.useId()
 
   const [userSubmissions, setUserSubmissions] = useState<any>(null)
   const [userSubmissionObject, setUserSubmissionObject] = useState<any>(null)
@@ -133,23 +158,21 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
       return
     }
     setChecking(true)
-    const result = await check(previousFor(c, list.slice(0, -1)), list[list.length - 1])
+    const checkPrefix = (n: number) => check(previousFor(c, list.slice(0, n - 1)), list[n - 1])
+    const restored = await restoredChecks(list.length, await checkPrefix(list.length), checkPrefix)
     setChecking(false)
-    const failed = !result || result.status === 'check_failed'
-    setServiceError(failed ? 'restore' : null)
-    setChecks(failed ? list.map(() => null) : restoredChecks(list.length, result))
+    setServiceError(restored ? null : 'restore')
+    setChecks(restored ?? list.map(() => null))
   }
 
   // --- TEACHER VIEW ---
   useEffect(() => {
     if (view === 'teacher' && assignmentTaskState?.assignmentTask?.contents) {
       const c = assignmentTaskState.assignmentTask.contents
-      const stack = c.checker_version === STACK_VERSION && Array.isArray(c.stack_coefficients)
-      // A STACK equation is not a linear one: switching type starts a blank equation.
       /* eslint-disable-next-line react-hooks/set-state-in-effect */
-      setContents({ equation: stack ? '' : c.equation ?? '', explanation: c.explanation ?? '' })
-      setDegree(stack ? 'quadratic' : 'linear')
-      setCoefficients(stack ? c.stack_coefficients.map(String) : ['', '', ''])
+      setContents({ equation: c.equation ?? '', explanation: c.explanation ?? '' })
+      setDegree(c.checker_version === STACK_VERSION ? 'stack' : 'linear')
+      setPreview(null)
     }
   }, [view, assignmentTaskState])
 
@@ -183,33 +206,16 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
   // --- SAVE (teacher) ---
   async function saveFC() {
     if (!assignmentTaskState?.assignmentTask?.assignment_task_uuid) return
-    // The server validates both kinds (supported linear equation / STACK pilot
-    // range) and its message is shown as-is.
-    let saved: MathStepsContents & { stack_coefficients?: number[] }
-    if (degree === 'quadratic') {
-      const abc = parseCoefficients(coefficients)
-      if (!abc) {
-        setEquationError(tk('coefficients_invalid'))
-        return
-      }
-      if (!hasRationalRoots(...abc)) {
-        setEquationError(tk('roots_not_rational'))
-        return
-      }
-      saved = {
-        checker_version: STACK_VERSION,
-        equation: quadraticEquation(...abc),
-        stack_coefficients: abc,
-        explanation: contents.explanation,
-      }
-    } else {
-      const equation = contents.equation.trim()
-      if (!equation) {
-        setEquationError(tk('equation_invalid'))
-        return
-      }
-      saved = { equation, explanation: contents.explanation }
+    // The server validates both kinds (supported linear equation / STACK
+    // allowlist and solvability) and its message is shown as-is.
+    const equation = contents.equation.trim()
+    if (!equation) {
+      setEquationError(tk(degree === 'stack' ? 'equation_required' : 'equation_invalid'))
+      return
     }
+    const saved: MathStepsContents = degree === 'stack'
+      ? { checker_version: STACK_VERSION, equation, explanation: contents.explanation }
+      : { equation, explanation: contents.explanation }
     setEquationError(null)
     const saveRes = await updateAssignmentTask(
       { contents: saved },
@@ -220,11 +226,24 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
     if (saveRes.success) {
       assignmentTaskStateHook({ type: 'reload' })
       toast.success(t('dashboard.assignments.editor.toasts.task_updated'))
-    } else if (saveRes.status === 400 && typeof saveRes.data?.detail === 'string') {
-      setEquationError(`${tk('server_invalid')}: ${saveRes.data.detail}`)
+    } else if (saveRes.status === 400 && saveRes.data?.detail) {
+      const d = saveRes.data.detail
+      setEquationError(`${tk('server_invalid')}: ${typeof d === 'string' ? d : reasonText(d.code, d.params, d.message)}`)
+    } else if (saveRes.status === 503) {
+      setEquationError(tk('preview_check_failed'))
     } else {
       toast.error(t('dashboard.assignments.editor.toasts.task_update_error'))
     }
+  }
+
+  // --- PREVIEW (teacher, STACK): the server parses and solves the equation ---
+  async function runPreview() {
+    const equation = contents.equation.trim()
+    if (!equation || previewing) return
+    setPreviewing(true)
+    const res = await previewStackEquation(equation, assignmentUUID, access_token)
+    setPreviewing(false)
+    setPreview(res.success ? res.data : { status: 'check_failed', reason: null, solution: null })
   }
 
   // --- SAVE PROGRESS (student): persist the steps only, never a grade ---
@@ -352,67 +371,66 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
               <label className="text-xs font-semibold text-slate-500">{tk('degree_label')}</label>
               <SegmentedControl<Degree>
                 value={degree}
-                onChange={(d) => { setEquationError(null); setDegree(d) }}
+                onChange={(d) => { setEquationError(null); setPreview(null); setDegree(d) }}
                 ariaLabel={tk('degree_label')}
                 options={[
                   { key: 'linear', label: tk('degree_linear') },
-                  { key: 'quadratic', label: tk('degree_quadratic') },
+                  { key: 'stack', label: tk('degree_stack') },
                 ]}
               />
             </div>
-            {degree === 'linear' ? (
-              <div className="flex flex-col space-y-1">
-                <label className="text-xs font-semibold text-slate-500">{tk('equation_label')}</label>
-                <input
-                  value={contents.equation}
-                  onChange={(e) => { setEquationError(null); setContents((prev) => ({ ...prev, equation: e.target.value })) }}
-                  placeholder="2(x + 3) = 10"
-                  className="px-3 py-1.5 text-sm font-mono border border-gray-200 rounded-md bg-white"
-                />
-                {equationError
-                  ? <p className="text-[11px] text-rose-600">{equationError}</p>
-                  : <p className="text-[10px] text-slate-400">{tk('equation_hint')}</p>}
-              </div>
-            ) : (
-              <div className="flex flex-col space-y-1">
-                <label className="text-xs font-semibold text-slate-500">{tk('coefficients_label')}</label>
-                <div className="flex flex-wrap gap-2">
-                  {(['a', 'b', 'c'] as const).map((name, i) => (
-                    <label key={name} className="flex items-center gap-1.5 text-sm font-mono text-slate-600">
-                      {name} =
-                      <input
-                        type="number"
-                        step={1}
-                        min={-MAX_STACK_COEFFICIENT}
-                        max={MAX_STACK_COEFFICIENT}
-                        value={coefficients[i]}
-                        onChange={(e) => {
-                          setEquationError(null)
-                          setCoefficients((prev) => prev.map((v, j) => (j === i ? e.target.value : v)))
-                        }}
-                        placeholder={['1', '-5', '6'][i]}
-                        className="w-24 px-3 py-1.5 text-sm font-mono border border-gray-200 rounded-md bg-white"
-                      />
-                    </label>
-                  ))}
-                </div>
-                <div className="flex items-center gap-2 text-sm">
-                  <span className="text-xs font-semibold text-slate-500">{tk('preview_label')}:</span>
-                  <span className="font-mono text-neutral-900">
-                    {(() => {
-                      const abc = parseCoefficients(coefficients)
-                      return abc ? quadraticEquation(...abc) : '—'
-                    })()}
-                  </span>
-                </div>
-                {equationError
-                  ? <p className="text-[11px] text-rose-600">{equationError}</p>
-                  : <p className="text-[10px] text-slate-400">{tk('coefficients_hint')}</p>}
-              </div>
-            )}
             <div className="flex flex-col space-y-1">
-              <label className="text-xs font-semibold text-slate-500">{tk('explanation_label')}</label>
+              <label htmlFor={`${fieldId}-equation`} className="text-xs font-semibold text-slate-500">{tk('equation_label')}</label>
+              <div className="flex gap-2">
+                <input
+                  id={`${fieldId}-equation`}
+                  value={contents.equation}
+                  onChange={(e) => {
+                    setEquationError(null)
+                    setPreview(null)
+                    setContents((prev) => ({ ...prev, equation: e.target.value }))
+                  }}
+                  readOnly={previewing}
+                  placeholder={degree === 'stack' ? 'x^2-4*x+1=0' : '2(x + 3) = 10'}
+                  className="flex-1 min-w-0 px-3 py-1.5 text-sm font-mono border border-gray-200 rounded-md bg-white"
+                />
+                {degree === 'stack' && (
+                  <button
+                    type="button"
+                    onClick={runPreview}
+                    disabled={previewing || !contents.equation.trim()}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-md border border-gray-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {tk('preview_label')}
+                  </button>
+                )}
+              </div>
+              {equationError
+                ? <p className="text-[11px] text-rose-600">{equationError}</p>
+                : <p className="text-[10px] text-slate-400">{tk(degree === 'stack' ? 'equation_hint_stack' : 'equation_hint')}</p>}
+              {degree === 'stack' && preview && (
+                <div role="status" className="flex flex-col gap-1 p-2.5 rounded-md bg-slate-50 text-sm">
+                  {preview.status !== 'invalid' && preview.status !== 'check_failed' && (
+                    <div className="text-neutral-900"><MaximaMath value={contents.equation.trim()} /></div>
+                  )}
+                  <p className={`text-xs font-semibold ${PREVIEW_STYLE[preview.status]}`}>
+                    {/* Only "invalid" has a reason the status text does not already say. */}
+                    {preview.status === 'invalid' && preview.reason
+                      ? reasonText(preview.reason, preview.params, preview.message)
+                      : tk(`preview_${preview.status}`)}
+                  </p>
+                  {preview.solution && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                      {tk('solution_label')}: <MaximaMath value={preview.solution} />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            <div className="flex flex-col space-y-1">
+              <label htmlFor={`${fieldId}-explanation`} className="text-xs font-semibold text-slate-500">{tk('explanation_label')}</label>
               <textarea
+                id={`${fieldId}-explanation`}
                 value={contents.explanation ?? ''}
                 onChange={(e) => setContents((prev) => ({ ...prev, explanation: e.target.value }))}
                 placeholder={tk('explanation_placeholder')}

@@ -1,7 +1,6 @@
 """STACK pilot: bounded author config and learner-safe REST grading."""
 
 import asyncio
-from fractions import Fraction
 
 import httpx
 import pytest
@@ -17,10 +16,12 @@ from src.db.courses.assignments import (
 from src.services.courses.activities.assignments import _strip_answer_key
 from src.services.courses.activities.assignments import (
     create_assignment_task,
+    preview_stack_equation,
     read_assignment_task,
     read_assignment_tasks,
     update_assignment_task,
 )
+from src.security.rbac import AccessAction
 from src.services.courses.activities.math_steps import stack_v1
 
 
@@ -56,40 +57,47 @@ def _stack_url(monkeypatch):
     monkeypatch.setenv("STACK_API_URL", "http://stack.test/grade")
 
 
-class TestStackConfiguration:
-    def test_integer_triple_builds_a_bounded_real_quadratic_and_exact_roots(self):
-        coefficients = stack_v1.validate_stack_task_contents(_CONTENTS)
+@pytest.fixture(autouse=True)
+def stack_solve():
+    """The create/update solve call; individual tests change its return value."""
+    with patch(
+        "src.services.courses.activities.assignments.solve_stack_equation",
+        new_callable=AsyncMock,
+        return_value=stack_v1.StackSolve("ok", None, "[x = 2] or [x = 3]"),
+    ) as mock:
+        yield mock
 
-        assert coefficients == (1, -5, 6)
-        assert stack_v1.quadratic_equation(coefficients) == "x^2-5*x+6=0"
-        assert stack_v1.quadratic_roots(coefficients) == (Fraction(2), Fraction(3))
+
+class TestStackConfiguration:
+    def test_stored_equation_is_all_that_is_validated(self):
+        assert stack_v1.validate_stack_task_contents(_CONTENTS) is None
+        free_form = {"checker_version": "stack_v1", "equation": "abs(x-1)=3"}
+        assert stack_v1.validate_stack_task_contents(free_form) is None
 
     @pytest.mark.parametrize(
         "contents",
         [
-            {**_CONTENTS, "stack_coefficients": [1, -5, 7]},
-            {**_CONTENTS, "stack_coefficients": [1, -4, 1]},  # irrational roots
-            {**_CONTENTS, "stack_coefficients": [0, -5, 6]},
-            {**_CONTENTS, "stack_coefficients": [1001, -5, 6]},
-            {**_CONTENTS, "stack_coefficients": [True, -5, 6]},
             {**_CONTENTS, "stack_question_definition": "questionvariables: unsafe"},
+            {**_CONTENTS, "teacher_answer": "x=2"},
             {**_CONTENTS, "equation": "x^2-5*x+6=0\nquestionvariables: 'bad'"},
+            {**_CONTENTS, "equation": "x=1;y=2"},
+            {"checker_version": "stack_v1"},
         ],
     )
-    def test_rejects_untrusted_or_mismatched_author_config(self, contents):
+    def test_rejects_untrusted_author_config(self, contents):
         with pytest.raises(stack_v1.StackConfigurationError):
             stack_v1.validate_stack_task_contents(contents)
 
     def test_task_config_validation_preserves_legacy_and_rejects_unknown_versions(self):
         assert stack_v1.validate_math_steps_task_config(
             AssignmentTaskTypeEnum.MATH_STEPS, {"equation": "2x+6=10"}
-        ) is None
+        ) is False
         assert stack_v1.validate_math_steps_task_config(
             AssignmentTaskTypeEnum.CUSTOM, {"checker_version": "custom", "stack_layout": []}
-        ) is None
+        ) is False
         assert stack_v1.validate_math_steps_task_config(
             AssignmentTaskTypeEnum.MATH_STEPS, _CONTENTS
-        ) == (1, -5, 6)
+        ) is True
         with pytest.raises(stack_v1.StackConfigurationError):
             stack_v1.validate_math_steps_task_config(
                 AssignmentTaskTypeEnum.MATH_STEPS,
@@ -123,7 +131,7 @@ async def _create_parent_assignment(db, org, course, chapter, activity):
 
 
 class TestNormalTaskCrudValidation:
-    async def test_create_accepts_valid_stack_config_and_rejects_mismatch(
+    async def test_create_accepts_valid_stack_config_and_rejects_bad_equation(
         self, db, org, course, chapter, activity, admin_user
     ):
         await _create_parent_assignment(db, org, course, chapter, activity)
@@ -135,7 +143,7 @@ class TestNormalTaskCrudValidation:
             contents=_CONTENTS,
         )
         invalid = valid.model_copy(
-            update={"contents": {**_CONTENTS, "equation": "x^2-5*x+7=0"}}
+            update={"contents": {**_CONTENTS, "equation": "x^2-5*x+7"}}
         )
         with patch(
             "src.services.courses.activities.assignments.authorize_assignment_access",
@@ -195,7 +203,7 @@ class TestNormalTaskCrudValidation:
         assert single.contents == learner_contents
         assert listed[0].contents == learner_contents
 
-    async def test_partial_update_keeps_config_and_rejects_detached_equation(
+    async def test_partial_update_keeps_config_and_rejects_bad_equation(
         self, db, org, course, chapter, activity, admin_user
     ):
         await _create_parent_assignment(db, org, course, chapter, activity)
@@ -227,7 +235,7 @@ class TestNormalTaskCrudValidation:
                     None,
                     created.assignment_task_uuid,
                     AssignmentTaskUpdate(
-                        contents={**_CONTENTS, "equation": "x^2-5*x+7=0"}
+                        contents={**_CONTENTS, "equation": "x^2-5*x+7"}
                     ),
                     admin_user,
                     db,
@@ -263,7 +271,6 @@ class TestStackRequests:
 
         result = await stack_v1.check_stack_step(
             _CONTENTS["equation"],
-            (1, -5, 6),
             "x^2 - 5*x + 6 = 0\n(x-2)*(x-3)=0",
             "x=3 or x=2",
         )
@@ -277,10 +284,11 @@ class TestStackRequests:
         assert payload["answers"] == {
             "ans1": "x^2 - 5*x + 6 = 0\n(x-2)*(x-3)=0\nx=3 or x=2"
         }
-        assert "x^2-5*x+6=0" in payload["questionDefinition"]
-        assert "x=2 nounor x=3" in payload["questionDefinition"]
-        assert "x=3 or x=2" not in payload["questionDefinition"]
-        assert "truenextnode: '1'" in payload["questionDefinition"]
+        definition = payload["questionDefinition"]
+        assert "ta:[x^2 - 5*x + 6 = 0];" in definition
+        assert "x=3 or x=2" not in definition
+        assert "answertest: AlgEquiv" in definition and "EqualComAss" not in definition
+        assert "SOL=" not in definition
 
     @pytest.mark.asyncio
     async def test_persisted_replay_anchors_on_the_stored_problem(self, monkeypatch):
@@ -296,7 +304,6 @@ class TestStackRequests:
 
         result = await stack_v1.grade_stack_steps(
             _CONTENTS["equation"],
-            (1, -5, 6),
             ["(x-2)*(x-3)=0", "x=2 or x=3"],
         )
 
@@ -320,7 +327,7 @@ class TestStackRequests:
             },
         )
         result = await stack_v1.check_stack_step(
-            _CONTENTS["equation"], (1, -5, 6), "x^2-5*x+6=0", "(x-2)*(x-3)=0"
+            _CONTENTS["equation"], "x^2-5*x+6=0", "(x-2)*(x-3)=0"
         )
         assert result.status == "valid" and not result.terminal
 
@@ -332,7 +339,7 @@ class TestStackRequests:
             },
         )
         result = await stack_v1.check_stack_step(
-            _CONTENTS["equation"], (1, -5, 6), "x^2-5*x+6=0", "x=4"
+            _CONTENTS["equation"], "x^2-5*x+6=0", "x=4"
         )
         assert result.status == "invalid"
 
@@ -343,7 +350,7 @@ class TestStackRequests:
             monkeypatch, {"isgradable": False, "prtresults": prtresults}
         )
         result = await stack_v1.check_stack_step(
-            _CONTENTS["equation"], (1, -5, 6), "x^2-5*x+6=0", "x=("
+            _CONTENTS["equation"], "x^2-5*x+6=0", "x=("
         )
         assert result.status == "unsupported"
         assert len(seen) == 1
@@ -356,13 +363,13 @@ class TestStackRequests:
         )
         with pytest.raises(stack_v1.StackTechnicalError):
             await stack_v1.check_stack_step(
-                _CONTENTS["equation"], (1, -5, 6), _CONTENTS["equation"], "x=2"
+                _CONTENTS["equation"], _CONTENTS["equation"], "x=2"
             )
 
         _install_stack_response(monkeypatch, {"isgradable": "yes"})
         with pytest.raises(stack_v1.StackTechnicalError):
             await stack_v1.check_stack_step(
-                _CONTENTS["equation"], (1, -5, 6), _CONTENTS["equation"], "x=2"
+                _CONTENTS["equation"], _CONTENTS["equation"], "x=2"
             )
 
     def test_student_lines_are_bounded_and_cannot_add_lines(self):
@@ -432,38 +439,207 @@ class TestStackNotConfigured:
                     None, "assignment_stack_config_test", task, admin_user, db
                 )
         assert exc.value.status_code == 400
-        assert exc.value.detail == (
-            "Invalid MATH_STEPS checker configuration: STACK is not configured on this server"
-        )
+        assert exc.value.detail == {
+            "code": "stack_not_configured",
+            "message": "Invalid MATH_STEPS checker configuration: STACK is not configured on this server",
+            "params": {},
+        }
 
 
-class TestSpecificValidationErrors:
-    async def test_create_and_update_report_the_stack_config_message(
-        self, db, org, course, chapter, activity, admin_user
-    ):
-        await _create_parent_assignment(db, org, course, chapter, activity)
-        bad = {**_CONTENTS, "equation": "x^2+1=0", "stack_coefficients": [1, 0, 1]}
+class TestStackSolveOutcomes:
+    """create/update re-run the server-side STACK solve (mocked here)."""
+
+    async def _create(self, db, contents):
         with patch(_AUTH, new_callable=AsyncMock), patch(_INDEX):
-            with pytest.raises(HTTPException) as error:
-                await create_assignment_task(
-                    None, "assignment_stack_config_test", _math_task(bad), admin_user, db
-                )
-            assert error.value.status_code == 400
-            assert "real roots" in error.value.detail
-
-            created = await create_assignment_task(
-                None, "assignment_stack_config_test", _math_task(_CONTENTS), admin_user, db
+            return await create_assignment_task(
+                None, "assignment_stack_config_test", _math_task(contents), None, db
             )
-            with pytest.raises(HTTPException) as error:
-                await update_assignment_task(
-                    None,
-                    created.assignment_task_uuid,
-                    AssignmentTaskUpdate(contents=bad),
-                    admin_user,
-                    db,
-                )
+
+    async def _update(self, db, uuid, **fields):
+        with patch(_AUTH, new_callable=AsyncMock), patch(_INDEX):
+            return await update_assignment_task(
+                None, uuid, AssignmentTaskUpdate(**fields), None, db
+            )
+
+    @pytest.fixture(autouse=True)
+    async def _parent(self, db, org, course, chapter, activity):
+        await _create_parent_assignment(db, org, course, chapter, activity)
+
+    async def test_allowlist_failure_is_400_without_a_stack_call(self, db, stack_solve):
+        with pytest.raises(HTTPException) as error:
+            await self._create(db, {**_CONTENTS, "equation": "2x=4"})
         assert error.value.status_code == 400
-        assert "real roots" in error.value.detail
+        assert error.value.detail["code"] == "implicit_multiplication"
+        assert error.value.detail["message"].startswith("Invalid MATH_STEPS checker configuration: ")
+        assert "*" in error.value.detail["message"]
+        stack_solve.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "status, reason",
+        [
+            ("no_real_solution", "no_real_solution"),
+            ("invalid", "already_solved"),
+        ],
+    )
+    async def test_create_and_update_reject_unusable_equations(
+        self, db, stack_solve, status, reason
+    ):
+        created = await self._create(db, _CONTENTS)
+        stack_solve.return_value = stack_v1.StackSolve(status, reason)
+        bad = {"checker_version": "stack_v1", "equation": "x^2+1=0"}
+        with pytest.raises(HTTPException) as error:
+            await self._create(db, bad)
+        expected = {
+            "code": reason,
+            "message": f"Invalid MATH_STEPS checker configuration: {stack_v1.SOLVE_MESSAGES[reason]}",
+            "params": {},
+        }
+        assert error.value.status_code == 400
+        assert error.value.detail == expected
+        with pytest.raises(HTTPException) as error:
+            await self._update(db, created.assignment_task_uuid, contents=bad)
+        assert error.value.status_code == 400
+        assert error.value.detail == expected
+
+    async def test_unsolved_equation_is_saved(self, db, stack_solve):
+        stack_solve.return_value = stack_v1.StackSolve("unsolved", "unsolved")
+        created = await self._create(
+            db, {"checker_version": "stack_v1", "equation": "x^5-x-1=0"}
+        )
+        assert created.contents["equation"] == "x^5-x-1=0"
+
+    async def test_stack_down_is_503_on_create_and_update(self, db, stack_solve):
+        created = await self._create(db, _CONTENTS)
+        stack_solve.side_effect = stack_v1.StackTechnicalError("down")
+        new = {"checker_version": "stack_v1", "equation": "abs(x-1)=3"}
+        with pytest.raises(HTTPException) as error:
+            await self._create(db, new)
+        assert error.value.status_code == 503
+        with pytest.raises(HTTPException) as error:
+            await self._update(db, created.assignment_task_uuid, contents=new)
+        assert error.value.status_code == 503
+
+    async def test_unchanged_equation_skips_stack_so_other_edits_work_while_it_is_down(
+        self, db, stack_solve
+    ):
+        created = await self._create(db, _CONTENTS)
+        assert stack_solve.await_count == 1
+        stack_solve.side_effect = stack_v1.StackTechnicalError("down")
+        renamed = await self._update(db, created.assignment_task_uuid, title="Renamed")
+        explained = await self._update(
+            db,
+            created.assignment_task_uuid,
+            contents={**_CONTENTS, "explanation": "new"},
+        )
+        assert renamed.title == "Renamed" and explained.contents["explanation"] == "new"
+        assert stack_solve.await_count == 1
+
+    async def test_changed_equation_is_solved_again(self, db, stack_solve):
+        created = await self._create(db, _CONTENTS)
+        await self._update(
+            db,
+            created.assignment_task_uuid,
+            contents={"checker_version": "stack_v1", "equation": "-2*x>4"},
+        )
+        assert stack_solve.await_count == 2
+        assert stack_solve.await_args.args == ("-2*x>4",)
+
+    async def test_equation_is_locked_once_learners_saved_work(self, db, stack_solve, admin_user):
+        from datetime import datetime
+        from src.db.courses.assignments import AssignmentTask, AssignmentTaskSubmission
+        from sqlmodel import select
+
+        created = await self._create(db, _CONTENTS)
+        task = (await db.execute(
+            select(AssignmentTask).where(AssignmentTask.assignment_task_uuid == created.assignment_task_uuid)
+        )).scalars().one()
+        now = str(datetime.now())
+        db.add(AssignmentTaskSubmission(
+            assignment_task_submission_uuid="ats_locked",
+            task_submission={"steps": ["(x-2)*(x-3)=0"]},
+            task_submission_grade_feedback="",
+            assignment_type=AssignmentTaskTypeEnum.MATH_STEPS,
+            user_id=admin_user.id,
+            activity_id=task.activity_id,
+            course_id=task.course_id,
+            chapter_id=task.chapter_id,
+            assignment_task_id=task.id,
+            creation_date=now,
+            update_date=now,
+        ))
+        await db.commit()
+
+        with pytest.raises(HTTPException) as error:
+            await self._update(
+                db, created.assignment_task_uuid,
+                contents={"checker_version": "stack_v1", "equation": "abs(x-1)=3"},
+            )
+        assert error.value.status_code == 400
+        assert error.value.detail["code"] == "equation_locked"
+        assert stack_solve.await_count == 1
+        # Other edits, including the explanation, still go through.
+        updated = await self._update(
+            db, created.assignment_task_uuid, contents={**_CONTENTS, "explanation": "new"}
+        )
+        assert updated.contents["explanation"] == "new"
+
+
+class TestStackPreview:
+    @pytest.fixture(autouse=True)
+    async def _parent(self, db, org, course, chapter, activity):
+        await _create_parent_assignment(db, org, course, chapter, activity)
+
+    async def _preview(self, db, equation):
+        with patch(_AUTH, new_callable=AsyncMock):
+            return await preview_stack_equation(
+                None, "assignment_stack_config_test", equation, None, db
+            )
+
+    async def test_returns_the_solve_result(self, db, stack_solve):
+        stack_solve.return_value = stack_v1.StackSolve("ok", None, "[x = 2]")
+        assert await self._preview(db, "x-2=0") == {
+            "status": "ok", "reason": None, "message": None, "params": {}, "solution": "[x = 2]"
+        }
+        stack_solve.return_value = stack_v1.StackSolve(
+            "no_real_solution", "no_real_solution", "emptyset"
+        )
+        result = await self._preview(db, "x^2+1=0")
+        assert result["status"] == "no_real_solution" and result["reason"] == "no_real_solution"
+        assert result["message"] == "The equation has no real solution"
+
+    async def test_allowlist_failure_is_invalid_without_a_stack_call(self, db, stack_solve):
+        result = await self._preview(db, "2x=4")
+        assert result["status"] == "invalid" and result["reason"] == "implicit_multiplication"
+        assert "*" in result["message"] and result["params"] == {}
+        result = await self._preview(db, "x=1#")
+        assert result["reason"] == "char_not_allowed" and result["params"] == {"token": "'#'"}
+        stack_solve.assert_not_awaited()
+
+    async def test_stack_trouble_is_check_failed(self, db, stack_solve):
+        stack_solve.side_effect = stack_v1.StackTechnicalError("STACK is busy")
+        assert await self._preview(db, "x-2=0") == {
+            "status": "check_failed", "reason": "checker_unavailable", "message": "STACK is busy",
+            "params": {}, "solution": None
+        }
+
+    async def test_requires_task_update_permission(self, db, stack_solve):
+        with patch(
+            _AUTH,
+            new_callable=AsyncMock,
+            side_effect=HTTPException(status_code=403, detail="no"),
+        ) as authorize:
+            with pytest.raises(HTTPException) as error:
+                await preview_stack_equation(
+                    None, "assignment_stack_config_test", "x-2=0", None, db
+                )
+        assert error.value.status_code == 403
+        assert authorize.await_args.args[-1] == AccessAction.UPDATE
+        stack_solve.assert_not_awaited()
+
+    async def test_unknown_assignment_is_404(self, db):
+        with pytest.raises(HTTPException) as error:
+            await preview_stack_equation(None, "missing", "x-2=0", None, db)
+        assert error.value.status_code == 404
 
 
 class TestLinearEquationValidation:
@@ -584,12 +760,12 @@ class TestStackConcurrencyCap:
     async def test_live_check_fails_fast_when_busy_without_http_call(self, monkeypatch, _cap_one):
         gate, calls = asyncio.Event(), []
         _install_gated_stack(monkeypatch, gate, calls)
-        first = asyncio.create_task(stack_v1.check_stack_step(_EQ, (1, -5, 6), _EQ, "x=2"))
+        first = asyncio.create_task(stack_v1.check_stack_step(_EQ, _EQ, "x=2"))
         while not calls:
             await asyncio.sleep(0)
 
         with pytest.raises(stack_v1.StackTechnicalError, match="busy"):
-            await stack_v1.check_stack_step(_EQ, (1, -5, 6), _EQ, "x=3")
+            await stack_v1.check_stack_step(_EQ, _EQ, "x=3")
         assert len(calls) == 1
 
         gate.set()
@@ -599,10 +775,10 @@ class TestStackConcurrencyCap:
     async def test_grading_waits_for_a_slot(self, monkeypatch, _cap_one):
         gate, calls = asyncio.Event(), []
         _install_gated_stack(monkeypatch, gate, calls)
-        first = asyncio.create_task(stack_v1.check_stack_step(_EQ, (1, -5, 6), _EQ, "x=2"))
+        first = asyncio.create_task(stack_v1.check_stack_step(_EQ, _EQ, "x=2"))
         while not calls:
             await asyncio.sleep(0)
-        graded = asyncio.create_task(stack_v1.grade_stack_steps(_EQ, (1, -5, 6), ["x=2"]))
+        graded = asyncio.create_task(stack_v1.grade_stack_steps(_EQ, ["x=2"]))
         await asyncio.sleep(0.01)
         assert not graded.done() and len(calls) == 1
 
@@ -615,11 +791,11 @@ class TestStackConcurrencyCap:
         gate, calls = asyncio.Event(), []
         _install_gated_stack(monkeypatch, gate, calls)
         monkeypatch.setattr(stack_v1, "STACK_TIMEOUT_SECONDS", 0.05)
-        first = asyncio.create_task(stack_v1.check_stack_step(_EQ, (1, -5, 6), _EQ, "x=2"))
+        first = asyncio.create_task(stack_v1.check_stack_step(_EQ, _EQ, "x=2"))
         while not calls:
             await asyncio.sleep(0)
         with pytest.raises(stack_v1.StackTechnicalError):
-            await stack_v1.grade_stack_steps(_EQ, (1, -5, 6), ["x=2"])
+            await stack_v1.grade_stack_steps(_EQ, ["x=2"])
         gate.set()
         await first
 
@@ -627,8 +803,8 @@ class TestStackConcurrencyCap:
     async def test_slot_is_released_after_http_error(self, monkeypatch, _cap_one):
         _install_stack_response(monkeypatch, exception=httpx.ConnectError("down"))
         with pytest.raises(stack_v1.StackTechnicalError):
-            await stack_v1.check_stack_step(_EQ, (1, -5, 6), _EQ, "x=2")
+            await stack_v1.check_stack_step(_EQ, _EQ, "x=2")
 
         _install_stack_response(monkeypatch, _OK)
-        result = await stack_v1.check_stack_step(_EQ, (1, -5, 6), _EQ, "x=2")
+        result = await stack_v1.check_stack_step(_EQ, _EQ, "x=2")
         assert result.status == "valid"

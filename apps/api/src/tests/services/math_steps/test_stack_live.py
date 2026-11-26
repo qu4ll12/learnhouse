@@ -21,6 +21,7 @@ from src.core.events.database import get_db_session
 from src.db.courses.assignments import Assignment, GradingTypeEnum
 from src.routers.courses.assignments import router as assignments_router
 from src.security.auth import get_current_user
+from src.services.courses.activities.math_steps import stack_v1
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("STACK_LIVE_URL"), reason="STACK_LIVE_URL not set"
@@ -183,10 +184,8 @@ class TestStackLive:
         flow = await flow_factory("assignment_live_good")
 
         # 1. Teacher creates; a complex-root quadratic is rejected specifically.
-        bad = await flow.create(
-            {**_STACK, "equation": "x^2+1=0", "stack_coefficients": [1, 0, 1]}
-        )
-        assert bad.status_code == 400 and "real roots" in bad.json()["detail"]
+        bad = await flow.create({"checker_version": "stack_v1", "equation": "x^2+1=0"})
+        assert bad.status_code == 400 and bad.json()["detail"]["code"] == "no_real_solution"
         created = await flow.create(_STACK)
         assert created.status_code == 200, created.text
         task = created.json()["assignment_task_uuid"]
@@ -257,4 +256,86 @@ class TestStackLive:
         assert (await flow.save(task, ["2x+6=10", "2x=4", "x=2"])).status_code == 200
         submitted = await flow.submit()
         assert submitted["submission_status"] == "GRADED", submitted
+        assert (await flow.task_submission(task))["grade"] == _MAX
+
+
+# Free-form problems (no answer key): (problem, correct chain, wrong chain).
+_CHAINS = {
+    "irrational": ("x^2-4*x+1=0",
+        ["(x-2)^2=3", "x-2=sqrt(3) or x-2=-sqrt(3)", "x=2+sqrt(3) or x=2-sqrt(3)"],
+        ["(x-2)^2=3", "x-2=sqrt(3)", "x=2+sqrt(3)"]),
+    "denominator": ("x^2/(x-1)=1/(x-1)", ["(x^2-1)/(x-1)=0", "x+1=0", "x=-1"],
+        ["x^2=1", "x=1 or x=-1"]),
+    "abs": ("abs(x-1)=3", ["x-1=3 or x-1=-3", "x=4 or x=-2"], ["x-1=3", "x=4"]),
+    "inequality": ("-2*x>4", ["x<-2"], ["x>-2"]),
+    "quad_inequality": ("x^2-5*x+6<0", ["(x-2)*(x-3)<0", "x>2 and x<3"],
+        ["(x-2)*(x-3)<0", "x<2 or x>3"]),
+    "system": ("x+y=3 and x-y=1", ["2*x=4 and x-y=1", "x=2 and y=1"],
+        ["2*x=4 and x-y=1", "x=2 and y=2"]),
+}
+
+
+@pytest.mark.usefixtures("stack_url")
+class TestFreeFormLive:
+    @pytest.mark.parametrize("name", list(_CHAINS))
+    async def test_correct_chain_is_valid_and_terminal(self, name):
+        problem, good, _ = _CHAINS[name]
+        result = await stack_v1.grade_stack_steps(problem, good)
+        assert (result.status, result.terminal) == ("valid", True)
+
+    @pytest.mark.parametrize("name", list(_CHAINS))
+    async def test_wrong_chain_is_invalid(self, name):
+        problem, _, bad = _CHAINS[name]
+        assert (await stack_v1.grade_stack_steps(problem, bad)).status == "invalid"
+
+    @pytest.mark.parametrize("name", list(_CHAINS))
+    async def test_preview_solves_each_supported_type(self, name):
+        solved = await stack_v1.solve_stack_equation(_CHAINS[name][0])
+        assert solved.status == "ok" and solved.solution, solved
+
+    @pytest.mark.parametrize(
+        "problem, status",
+        [
+            ("x^2+1=0", "no_real_solution"),
+            ("x=3", "invalid"),
+            ("x=1 and y=2", "invalid"),
+            ("x+1=x+1", "invalid"),
+            ("x^5-x-1=0", "unsolved"),
+        ],
+    )
+    async def test_preview_rejects_unusable_problems(self, problem, status):
+        assert (await stack_v1.solve_stack_equation(problem)).status == status
+
+    async def test_legacy_quadratic_with_coefficients_grades_with_the_new_template(self):
+        assert stack_v1.validate_math_steps_task_config("MATH_STEPS", _STACK) is True
+        good = await stack_v1.grade_stack_steps(_EQ, _GOOD_CHAIN)
+        assert (good.status, good.terminal) == ("valid", True)
+        assert (await stack_v1.grade_stack_steps(_EQ, ["(x-2)*(x-3)=0", "x=2"])).terminal is False
+        assert (await stack_v1.grade_stack_steps(_EQ, ["x=4"])).status == "invalid"
+
+    async def test_preview_endpoint_and_free_form_task_flow(self, flow_factory, http):
+        flow = await flow_factory("assignment_live_free_form")
+        flow.as_("teacher")
+        url = f"/api/v1/assignments/{flow.a}/tasks/stack_preview"
+        ok = await http.post(url, json={"equation": "abs(x-1)=3"})
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["status"] == "ok" and ok.json()["solution"]
+        solved = await http.post(url, json={"equation": "x=3"})
+        assert (solved.json()["status"], solved.json()["reason"]) == ("invalid", "already_solved")
+        star = (await http.post(url, json={"equation": "2x=4"})).json()
+        assert (star["status"], star["reason"]) == ("invalid", "implicit_multiplication")
+
+        # Already-solved problems cannot be saved; a free-form task grades end to end.
+        rejected = await flow.create({"checker_version": "stack_v1", "equation": "x=3"})
+        assert rejected.status_code == 400
+        assert rejected.json()["detail"]["code"] == "already_solved"
+        assert rejected.json()["detail"]["message"].startswith("Invalid MATH_STEPS checker configuration: ")
+        created = await flow.create({"checker_version": "stack_v1", "equation": "abs(x-1)=3"})
+        assert created.status_code == 200, created.text
+        task = created.json()["assignment_task_uuid"]
+        result = await flow.check(task, "abs(x-1)=3", "x-1=3 or x-1=-3")
+        assert (result["status"], result["terminal"]) == ("valid", False)
+        assert (await flow.check(task, "abs(x-1)=3", "x=4"))["status"] == "invalid"
+        assert (await flow.save(task, _CHAINS["abs"][1])).status_code == 200
+        assert (await flow.submit())["submission_status"] == "GRADED"
         assert (await flow.task_submission(task))["grade"] == _MAX

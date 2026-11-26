@@ -196,6 +196,19 @@ export async function checkMathStep(
   return res
 }
 
+export async function previewStackEquation(
+  equation: string,
+  assignmentUUID: string,
+  access_token: string
+) {
+  const result: any = await fetch(
+    `${getAPIUrl()}assignments/${assignmentUUID}/tasks/stack_preview`,
+    RequestBodyWithAuthHeader('POST', { equation }, null, access_token)
+  )
+  const res = await getResponseMetadata(result)
+  return res
+}
+
 export async function reorderAssignmentTasks(
   taskUUIDs: string[],
   assignmentUUID: string,

@@ -63,6 +63,7 @@ from src.services.courses.activities.assignments import (
     update_assignment_submission,
     update_assignment_task,
     check_math_step,
+    preview_stack_equation,
 )
 from src.services.courses.activities.math_steps.stack_v1 import (
     MAX_STACK_ANSWER_CHARS,
@@ -82,6 +83,10 @@ class MathStepCheckBody(BaseModel):
     # checker tasks the existing {previous, current} behavior is unchanged.
     previous: str = Field(..., max_length=MAX_STACK_ANSWER_CHARS)
     current: str = Field(..., max_length=MAX_STACK_LINE_CHARS)
+
+
+class StackPreviewBody(BaseModel):
+    equation: str = Field(..., max_length=MAX_STACK_LINE_CHARS)
 
 
 router = APIRouter()
@@ -406,6 +411,29 @@ async def api_reorder_assignment_tasks(
     """
     return await reorder_assignment_tasks(
         request, assignment_uuid, order_object, current_user, db_session
+    )
+
+
+@router.post(
+    "/{assignment_uuid}/tasks/stack_preview",
+    summary="Preview a STACK equation",
+    description="Teacher-only check of a free-form MATH_STEPS equation before saving: status is ok, no_real_solution, unsolved, invalid or check_failed; `solution` is the checker's solution for the teacher to verify. The authenticated user must have permission to edit the parent course.",
+    responses={
+        200: {"description": "Preview result (status, reason, solution)."},
+        401: {"description": "Authentication required"},
+        403: {"description": "User lacks permission to edit this assignment"},
+        404: {"description": "Assignment not found"},
+    },
+)
+async def api_preview_stack_equation(
+    request: Request,
+    assignment_uuid: str,
+    body: StackPreviewBody,
+    current_user: PublicUser = Depends(get_current_user),
+    db_session=Depends(get_db_session),
+):
+    return await preview_stack_equation(
+        request, assignment_uuid, body.equation, current_user, db_session
     )
 
 

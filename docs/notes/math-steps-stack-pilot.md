@@ -11,22 +11,36 @@ Thêm loại task **MATH_STEPS**: học sinh giải phương trình từng bư�
 | Loại đề | Bộ kiểm tra | Nhận diện |
 |---|---|---|
 | Bậc nhất (mặc định) | MATHCDT v1, chạy trong API | `contents` không có `checker_version` |
-| Bậc hai (pilot) | STACK + Maxima, dịch vụ ngoài | `contents.checker_version = "stack_v1"` |
+| Nâng cao (pilot) | STACK + Maxima, dịch vụ ngoài | `contents.checker_version = "stack_v1"` |
 
-Phạm vi pilot bậc hai: hệ số nguyên trong khoảng −1000 đến 1000, a ≠ 0,
-nghiệm thực hữu tỉ (gồm nghiệm phân số và nghiệm kép).
+Đề STACK là phương trình/bất phương trình tự do do giáo viên gõ, **không có
+đáp án giáo viên**. STACK kiểm tra từng bước bằng `EquivFirst` với
+`ta:[đề]`, rồi quyết định "đã giải xong" bằng một vị từ Maxima: dòng cuối là
+một cây `or`/`and` mà mỗi lá có dạng `biến QUAN_HỆ hằng số thực` (hoặc
+`hằng số QUAN_HỆ biến` với bất đẳng thức).
+
+Loại đề đã kiểm tra trên STACK local (chuỗi đúng → hợp lệ và giải xong,
+chuỗi sai → sai): bậc hai nghiệm vô tỉ (`x^2-4*x+1=0`), ẩn ở mẫu
+(`x^2/(x-1)=1/(x-1)`), trị tuyệt đối (`abs(x-1)=3`), bất phương trình bậc
+nhất (`-2*x>4`), bất phương trình bậc hai (`x^2-5*x+6<0`), hệ hai phương
+trình bậc nhất (`x+y=3 and x-y=1`). Đề bậc hai cũ (hệ số a, b, c) vẫn chạy.
 
 ## 2. Luồng sử dụng
 
-1. **Giáo viên** thêm task "Math steps" và chọn *Bậc nhất* (nhập phương
-   trình tự do) hoặc *Bậc hai* (nhập a, b, c, xem trước phương trình).
-   Đề ngoài phạm vi bị từ chối với lý do cụ thể.
+1. **Giáo viên** thêm task "Math steps" và chọn *Bậc nhất* hoặc *Nâng cao
+   (STACK)*; cả hai đều nhập phương trình tự do. Với STACK, nút *Xem trước*
+   gọi `stack_preview`: hiển thị phương trình bằng KaTeX, nghiệm Maxima tìm
+   được, hoặc cảnh báo/lý do lỗi. Khi lưu, server kiểm tra lại; đề ngoài
+   phạm vi bị từ chối với lý do cụ thể.
 2. **Học sinh** nhập từng bước rồi nhấn Enter. Mỗi bước nhận một trong các
    trạng thái: hợp lệ còn dang dở / giải xong / sai / cú pháp chưa hỗ trợ /
    lỗi dịch vụ (có nút *Thử lại*, giữ nguyên dòng đang nhập). Chỉ thêm được
    bước mới sau một bước hợp lệ; bước sai thì "Lấy lại bước cuối".
 3. **Mở lại bài**: các bước đã lưu được hiển thị lại. Với đề STACK, cả chuỗi
-   được kiểm tra bằng **một** request (không phải mỗi dòng một request).
+   được kiểm tra bằng **một** request (không phải mỗi dòng một request). Nếu
+   chuỗi không hợp lệ (ví dụ giáo viên đã đổi đề), giao diện chia đôi các đoạn
+   đầu của chuỗi (thêm tối đa ⌈log₂ n⌉ request) để đánh dấu bước sai đầu tiên;
+   các bước sau đó không được đánh dấu.
 4. **Nộp bài**: server tự chấm lại toàn bộ chuỗi từ đề gốc đã lưu. Điểm
    client gửi lên (luôn là 0) bị bỏ qua. Chấm theo kiểu tất cả hoặc không:
    mọi bước hợp lệ và bước cuối là đáp số đầy đủ.
@@ -35,6 +49,8 @@ nghiệm thực hữu tỉ (gồm nghiệm phân số và nghiệm kép).
 
 ```jsonc
 // AssignmentTask.contents, đề STACK
+{ "checker_version": "stack_v1", "equation": "x+y=3 and x-y=1", "explanation": "…" }
+// Đề STACK cũ (vẫn hợp lệ, stack_coefficients bị bỏ qua)
 { "checker_version": "stack_v1", "equation": "x^2-5*x+6=0",
   "stack_coefficients": [1, -5, 6], "explanation": "…" }
 // AssignmentTask.contents, đề bậc nhất
@@ -43,9 +59,27 @@ nghiệm thực hữu tỉ (gồm nghiệm phân số và nghiệm kép).
 { "steps": ["(x-2)*(x-3)=0", "x=2 or x=3"] }
 ```
 
-- `equation` của đề STACK phải trùng với phương trình sinh ra từ a, b, c.
-  Định nghĩa câu hỏi gửi STACK do server tự sinh từ a, b, c; giáo viên không
-  gửi được nội dung tuỳ ý cho STACK.
+- Không cần migration dữ liệu: đề cũ đã lưu `equation`, và `equation` cũ
+  qua được allowlist. Sửa đề cũ bằng giao diện mới sẽ bỏ `stack_coefficients`.
+- **Allowlist** (thay cho nguyên tắc cũ "giáo viên không gửi được nội dung
+  tuỳ ý cho STACK"): `equation` là chữ duy nhất của giáo viên đi vào định
+  nghĩa câu hỏi STACK, nên server kiểm tra nó bằng tokenizer
+  (`validate_stack_equation`) ở mọi lần tạo/sửa, kiểm tra bước và chấm:
+  - tối đa 200 ký tự, chỉ dấu cách là khoảng trắng;
+  - chỉ có: số (tối đa 6 chữ số phần nguyên và 6 chữ số phần thập phân),
+    biến `x`, `y`, `+ - * / ^ ( )`, `= < > <= >=`, hàm `sqrt(`/`abs(`,
+    từ `and`/`or`. Mọi ký tự/tên khác bị từ chối (`: ; $ ? ' " \ % ! [ ] , #`,
+    `system`, `ev`, `nounand`, `xy`, `e`, ký tự ngoài ASCII…). Không có dấu
+    phẩy vì không có hàm nhiều đối số, và dấu phẩy ở cấp ngoài sẽ tách list `ta`;
+  - phải viết `*` (`2x`, `x(`, `)(` bị từ chối); số mũ là số nguyên 0–10,
+    không có mũ chồng, tối đa 6 dấu `^`; chia cho hằng 0 bị từ chối;
+  - ngoặc cân bằng; quan hệ và `and`/`or` chỉ ở ngoài ngoặc; mỗi vế của
+    `and`/`or` có đúng một quan hệ; có ít nhất một biến;
+  - `sqrt` có biến bên trong (phương trình vô tỉ) bị từ chối;
+  - đề đã ở dạng đáp số (`x=3`, `x=1 and y=2`) hoặc đồng nhất thức
+    (`x+1=x+1`, `x^2>=0`) bị từ chối; phần này do STACK kiểm tra khi tạo/sửa.
+- Trong `ta`, server đổi `and`/`or` thành `nounand`/`nounor`; dòng đầu gửi
+  STACK vẫn là `equation` với `and`/`or` như học sinh gõ.
 - Học sinh nhận được `checker_version` nhưng **không** nhận `stack_*`.
 - Migration `m4t5h6s7t8e9` thêm giá trị enum `MATH_STEPS`. Downgrade không gỡ
   được giá trị enum (giới hạn của Postgres).
@@ -62,10 +96,35 @@ nghiệm thực hữu tỉ (gồm nghiệm phân số và nghiệm kép).
   `terminal = true` khi đã giải xong.
 - Chỉ để phản hồi, không ảnh hưởng điểm.
 
-**Tạo/sửa task**: server kiểm tra cấu hình và trả 400 kèm lý do:
-không có nghiệm thực, nghiệm không hữu tỉ, phương trình bậc nhất không hợp
-lệ hoặc đã là đáp số, server chưa cấu hình STACK. Đề bậc nhất cũ chỉ bị kiểm
-tra lại khi phương trình thay đổi.
+**`POST /assignments/{a}/tasks/stack_preview`** `{ equation }` →
+`{ status, reason, message, params, solution }` (chỉ người có quyền sửa task
+của bài tập). `reason` là mã lý do (ví dụ `implicit_multiplication`,
+`no_real_solution`) để giao diện dịch cùng `params`; `message` là câu tiếng Anh
+cho client API.
+
+- `status`: `ok` | `no_real_solution` | `unsolved` | `invalid` | `check_failed`.
+- Server chạy allowlist, rồi nhờ Maxima giải: `fourier_elim`, nếu không đổi
+  gì thì `solve`. `emptyset` hoặc mọi nghiệm chứa `%i` → `no_real_solution`;
+  `universalset` → `invalid` (đồng nhất thức); kết quả không ở dạng nghiệm →
+  `unsolved`. Đề có `or` không được giải, chỉ kiểm tra dạng đáp số → `unsolved`.
+- `solution` là chuỗi Maxima, ví dụ `[x = 2-sqrt(3),x = sqrt(3)+2]`,
+  `[2 < x,x < 3]`, `[x = 4] or [x = -2]`, `[x = 2,y = 1]`, `emptyset`.
+- STACK chưa cấu hình, lỗi hoặc bận → `check_failed` (HTTP 200).
+
+**Tạo/sửa task**: server kiểm tra cấu hình:
+
+- Allowlist sai, `invalid`, `no_real_solution`, hoặc server chưa cấu hình
+  STACK → 400, `detail = { code, message, params }`; `code` dùng chung mã với
+  `reason` ở trên, `message` bắt đầu bằng `Invalid MATH_STEPS checker configuration:`.
+- `unsolved` → vẫn lưu (giao diện chỉ cảnh báo khi xem trước).
+- STACK lỗi hoặc bận khi cần giải → 503, không lưu; giáo viên thử lại.
+- Chỉ gọi STACK khi phương trình STACK mới hoặc thay đổi, nên sửa lời giải
+  mẫu vẫn được khi STACK lỗi. Đề bậc nhất cũ cũng chỉ bị kiểm tra lại khi
+  phương trình thay đổi.
+- Khi task đã có bài làm của học sinh (kể cả đang làm dở), không đổi được
+  `equation` hay `checker_version` → 400 `equation_locked`. Lý do: các bước đã
+  lưu được kiểm tra theo đề cũ, và chấm lại sẽ tốn một lượt gọi STACK cho mỗi
+  học sinh. Muốn đổi đề thì tạo task mới.
 
 ## 5. Khi STACK lỗi hoặc quá tải
 
@@ -96,7 +155,7 @@ tra lại khi phương trình thay đổi.
 
 | Biến môi trường | Ý nghĩa |
 |---|---|
-| `STACK_API_URL` | URL đầy đủ của endpoint STACK `/grade`. Không đặt thì không tạo được đề bậc hai. |
+| `STACK_API_URL` | URL đầy đủ của endpoint STACK `/grade`. Không đặt thì không tạo được đề STACK. |
 | `STACK_MAX_CONCURRENCY` | Số lượt gọi STACK cùng lúc mỗi worker, mặc định 10 |
 | `LEARNHOUSE_ASSIGNMENT_REGRADE_DISABLED` | Đặt bất kỳ giá trị nào để tắt job chấm lại |
 
@@ -105,8 +164,10 @@ giữa các worker.
 
 ## 8. Cú pháp cho học sinh (đề STACK)
 
-Theo Maxima: `*` cho phép nhân, `^` cho luỹ thừa, `or` giữa các nghiệm.
-Ví dụ: `(x-2)*(x-3)=0` rồi `x=2 or x=3`.
+Theo Maxima: `*` cho phép nhân, `^` cho luỹ thừa, `sqrt(…)`, `abs(…)`,
+`< > <= >=`, `or`/`and` giữa các điều kiện. Ví dụ: `(x-2)*(x-3)=0` rồi
+`x=2 or x=3`; `x>2 and x<3`; `x=2 and y=1`. Học sinh gõ `or`/`and`,
+không gõ `nounor`/`nounand`.
 
 ## 9. Kiểm thử
 
@@ -148,5 +209,20 @@ duyệt.
 - Đổi cấu hình chấm điểm của bài tập sẽ chấm lại mọi bài qua STACK ngay trong
   request của giáo viên; với lớp đông, request này có thể chậm.
 - Mới dịch tiếng Việt, tiếng Anh và tiếng Ả Rập; các ngôn ngữ khác hiện tiếng Anh.
-- Phương trình hiển thị theo cú pháp Maxima (`x^2`, `*`), chưa hiển thị dạng toán học.
+- Phương trình hiển thị cho học sinh vẫn theo cú pháp Maxima (`x^2`, `*`);
+  chỉ phần xem trước của giáo viên dùng KaTeX (phép chia hiển thị `a/b`).
+- Chưa hỗ trợ phương trình vô tỉ (`sqrt(x+2)=x`): Maxima không giải được
+  và EquivFirst không kiểm tra được, nên allowlist chặn.
+- Số thập phân được allowlist cho qua nhưng chưa kiểm thử với STACK.
+- `fourier_elim`/`solve` có thể chậm; quá 8 giây (timeout STACK) thì xem
+  trước báo `check_failed` và lưu trả 503. Giới hạn `^` là đếm số lượng,
+  không phân tích độ lớn biểu thức.
+- Một số đề Maxima giải không ra dạng nghiệm (ví dụ `x^3=1`,
+  `x^5-x-1=0`) → `unsolved`: vẫn lưu được, giáo viên tự chịu trách nhiệm
+  rằng học sinh đi được tới đáp số.
+- Đề gây lỗi Maxima (ví dụ chia cho biểu thức bằng 0) trả về như STACK lỗi
+  (`check_failed`/503), không có lý do rõ.
+- Với hệ phi tuyến, một nghiệm có phần ảo ở một biến vẫn có thể hiện `ok`.
+- `stack_preview` không có rate limit riêng (chỉ giáo viên gọi, dùng chung
+  giới hạn số lượt gọi STACK cùng lúc).
 - Tool AI chỉ tạo được đề bậc nhất.

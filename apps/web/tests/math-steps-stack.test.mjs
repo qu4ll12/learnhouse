@@ -1,17 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { hasRationalRoots, quadraticEquation, restoredChecks, stackPrevious } from "../lib/assignments/mathSteps.ts";
-
-describe("quadraticEquation", () => {
-  // Expected strings come from the API's stack_v1.quadratic_equation().
-  test("matches the server's canonical equation", () => {
-    expect(quadraticEquation(1, -5, 6)).toBe("x^2-5*x+6=0");
-    expect(quadraticEquation(-1, 0, 4)).toBe("-x^2+4=0");
-    expect(quadraticEquation(2, 1, 0)).toBe("2*x^2+x=0");
-    expect(quadraticEquation(4, -4, 1)).toBe("4*x^2-4*x+1=0");
-    expect(quadraticEquation(1, -1, 0)).toBe("x^2-x=0");
-  });
-});
+import { maximaToTex, restoredChecks, stackPrevious } from "../lib/assignments/mathSteps.ts";
 
 describe("stack chain", () => {
   test("previous carries the equation and every earlier step", () => {
@@ -21,27 +10,65 @@ describe("stack chain", () => {
 
   const result = (status, terminal = false) => ({ status, feedback: "", example: null, terminal });
 
-  test("one chain result restores every line", () => {
-    const checks = restoredChecks(2, result("valid", true));
+  // checkPrefix stub for a chain whose first `firstBad` steps (1-based) include the
+  // first wrong one; records how many prefixes were requested.
+  const prefixes = (firstBad) => {
+    const asked = [];
+    const fn = async (n) => (asked.push(n), result(n >= firstBad ? "invalid" : "valid"));
+    return { fn, asked };
+  };
+  const none = async () => { throw new Error("a valid chain needs no extra request"); };
+
+  test("a valid chain restores every line from one result", async () => {
+    const checks = await restoredChecks(2, result("valid", true), none);
     expect(checks.map((c) => c.status)).toEqual(["valid", "valid"]);
     expect(checks.map((c) => c.terminal)).toEqual([false, true]);
-    expect(restoredChecks(2, result("invalid")).map((c) => c.status)).toEqual(["valid", "invalid"]);
-    expect(restoredChecks(1, result("unsupported")).map((c) => c.status)).toEqual(["unsupported"]);
+    expect(await restoredChecks(0, result("valid"), none)).toEqual([]);
   });
 
-  test("a checker outage marks nothing", () => {
-    expect(restoredChecks(2, result("check_failed"))).toEqual([null, null]);
-    expect(restoredChecks(0, result("valid"))).toEqual([]);
+  test("an invalid chain marks its first wrong line, not a later one", async () => {
+    // Saved for an older equation: line 1 is already wrong for the current one.
+    const first = prefixes(1);
+    expect((await restoredChecks(2, result("invalid"), first.fn)).map((c) => c?.status)).toEqual(["invalid", undefined]);
+    expect(first.asked).toEqual([1]);
+    const last = prefixes(5);
+    const checks = await restoredChecks(5, result("invalid"), last.fn);
+    expect(checks.map((c) => c?.status)).toEqual(["valid", "valid", "valid", "valid", "invalid"]);
+    expect(last.asked.length).toBeLessThanOrEqual(3);
+    const middle = prefixes(3);
+    expect((await restoredChecks(6, result("invalid"), middle.fn)).map((c) => c?.status))
+      .toEqual(["valid", "valid", "invalid", undefined, undefined, undefined]);
+    expect((await restoredChecks(1, result("unsupported"), none)).map((c) => c.status)).toEqual(["unsupported"]);
+  });
+
+  test("a checker outage marks nothing", async () => {
+    expect(await restoredChecks(2, result("check_failed"), none)).toBeNull();
+    expect(await restoredChecks(2, null, none)).toBeNull();
+    expect(await restoredChecks(3, result("invalid"), async () => null)).toBeNull();
   });
 });
 
-describe("hasRationalRoots", () => {
-  test("mirrors the server's rational-real-root rule", () => {
-    expect(hasRationalRoots(1, -5, 6)).toBe(true);
-    expect(hasRationalRoots(1, 0, 1)).toBe(false);
-    expect(hasRationalRoots(1, 0, -2)).toBe(false);
-    expect(hasRationalRoots(1, -2, 1)).toBe(true);
-    expect(hasRationalRoots(4, -4, 1)).toBe(true);
-    expect(hasRationalRoots(2, 1, 0)).toBe(true);
+describe("maximaToTex", () => {
+  test("renders the supported equation types", () => {
+    expect(maximaToTex("x^2-5*x+6=0")).toBe("x^{2}-5x+6=0");
+    expect(maximaToTex("x^2/(x-1)=1/(x-1)")).toBe("x^{2}/\\left(x-1\\right)=1/\\left(x-1\\right)");
+    expect(maximaToTex("abs(x-1)=3")).toBe("\\left|x-1\\right|=3");
+    expect(maximaToTex("-2*x>=4")).toBe("-2x\\ge 4");
+    expect(maximaToTex("x+y=3 and x-y=1")).toBe("x+y=3\\ \\text{and}\\ x-y=1");
+    expect(maximaToTex("x^10=2*3")).toBe("x^{10}=2\\cdot 3");
+  });
+
+  test("renders Maxima solutions", () => {
+    expect(maximaToTex("[x = 2-sqrt(3),x = sqrt(3)+2]")).toBe("[x=2-\\sqrt{3},\\ x=\\sqrt{3}+2]");
+    expect(maximaToTex("[x = %i,x = -%i]")).toBe("[x=i,\\ x=-i]");
+    expect(maximaToTex("emptyset")).toBe("\\varnothing ");
+  });
+
+  test("falls back to raw text on anything unexpected", () => {
+    expect(maximaToTex("x=\\href{a}{b}")).toBeNull();
+    expect(maximaToTex("(x+1=2")).toBeNull();
+    expect(maximaToTex("x+1)=2")).toBeNull();
+    expect(maximaToTex("x^=2")).toBeNull();
+    expect(maximaToTex("x:1")).toBeNull();
   });
 });
