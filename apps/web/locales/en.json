@@ -9604,7 +9604,7 @@
             "degree_linear": "Linear",
             "preview_label": "Preview",
             "server_invalid": "The server rejected this equation",
-            "instructions_stack": "Write one equivalent equation per step and press Enter. Use * for multiplication, ^ for powers, sqrt(…) and abs(…), and or/and between conditions, e.g. (x-1)*(x+4)=0. Finish with the answer, e.g. x=1 or x=-4, x>2 and x<3, or x=2 and y=1.",
+            "instructions_stack": "Enter each step with your keyboard or the math keyboard, then press Enter or Check step. Type / to make a fraction and press → to leave the denominator; type | for an absolute value. Finish with the answer, e.g. x=1 or x=-4, x>2 and x<3, or x=2 and y=1.",
             "step_placeholder_stack": "Next step, e.g. (x-1)*(x+4)=0",
             "valid_partial": "Valid step. Keep going until you reach the final answer.",
             "restore_failed": "Could not re-check your saved steps.",

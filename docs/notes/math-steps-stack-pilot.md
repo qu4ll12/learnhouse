@@ -32,7 +32,9 @@ trình bậc nhất (`x+y=3 and x-y=1`). Đề bậc hai cũ (hệ số a, b, c)
    gọi `stack_preview`: hiển thị phương trình bằng KaTeX, nghiệm Maxima tìm
    được, hoặc cảnh báo/lý do lỗi. Khi lưu, server kiểm tra lại; đề ngoài
    phạm vi bị từ chối với lý do cụ thể.
-2. **Học sinh** nhập từng bước rồi nhấn Enter. Mỗi bước nhận một trong các
+2. **Học sinh** nhập từng bước rồi nhấn Enter (đề STACK: ô MathLive, Enter
+   hoặc nút *Kiểm tra bước*, có bàn phím toán trên thiết bị cảm ứng, mục 8).
+   Đề và các bước đã nhập hiển thị bằng KaTeX. Mỗi bước nhận một trong các
    trạng thái: hợp lệ còn dang dở / giải xong / sai / cú pháp chưa hỗ trợ /
    lỗi dịch vụ (có nút *Thử lại*, giữ nguyên dòng đang nhập). Chỉ thêm được
    bước mới sau một bước hợp lệ; bước sai thì "Lấy lại bước cuối".
@@ -174,6 +176,35 @@ Theo Maxima: `*` cho phép nhân, `^` cho luỹ thừa, `sqrt(…)`, `abs(…)`,
 `x=2 or x=3`; `x>2 and x<3`; `x=2 and y=1`. Học sinh gõ `or`/`and`,
 không gõ `nounor`/`nounand`.
 
+**Ô nhập MathLive** (chỉ đề STACK, chỉ màn hình học sinh; đề bậc nhất và ô
+phương trình của giáo viên vẫn là ô chữ). Học sinh gõ như công thức: `/` tạo
+phân số (→ để ra khỏi mẫu số), `|` tạo trị tuyệt đối, `^` tạo số mũ, `abs`
+cũng tạo trị tuyệt đối. Client lấy `getValue('ascii-math')`, đổi `|…|` thành
+`abs(…)` và gộp khoảng trắng (`mathliveToMaxima`); bước gửi đi và lưu vẫn là
+chuỗi Maxima như trước. MathLive 0.111.4 cho ra (đã thử trên STACK local, khoá
+bằng `TestMathLiveStringsLive`):
+
+| Học sinh gõ | Chuỗi gửi STACK |
+|---|---|
+| `x^2` | `x^2` |
+| `(x-1)/(x+2)` | `((x-1))/((x+2))` |
+| `-1/2` | `-(1)/(2)` |
+| `sqrt3` | `sqrt(3)` |
+| `<=` | `<=` |
+| `or`, `and` | không đổi |
+| `2*x` | `2 * x` |
+| `\|x-1\|` | `abs(x-1)` |
+| `x^10` | `x^(10)` (đã tắt `smartSuperscript`, nếu không thành `x^1 0`) |
+
+STACK nhận tất cả các chuỗi trên, kể cả nhân ngầm `2x` (`insertstars`).
+"Lấy lại bước cuối" nạp chuỗi Maxima trở lại ô (`setValue(…, ascii-math)`),
+gửi lại không sửa thì ra cùng chuỗi. Bước chỉ được gửi khi nhấn Enter hoặc
+nút *Kiểm tra bước*, không gửi khi rời ô; ô chỉ đọc trong lúc chờ kiểm tra.
+MathLive được tải động trong `useEffect`; nếu tải lỗi, ô chữ cũ hiện ra và
+vẫn dùng được. Bàn phím toán (4 hàng: số, `+ − × ÷`, mũ, căn, trị tuyệt
+đối, ngoặc, quan hệ, *hoặc*/*và*, mũi tên) chỉ tự hiện trên thiết bị cảm
+ứng; không có phím Enter, gửi bằng nút *Kiểm tra bước*.
+
 ## 9. Kiểm thử
 
 ```bash
@@ -195,6 +226,15 @@ desktop bằng Chrome (sau khi chuyển sang phương trình tự do):
   đủ các bước; mở lại chuỗi sai chỉ đánh dấu bước sai đầu tiên; nộp bài →
   `GRADED`, 200/200.
 
+Ô nhập MathLive (2026-11-27, Chrome, tiếng Việt, đề "Thử tay MathLive"):
+gõ phân số, trị tuyệt đối, `or` → các bước hợp lệ và giải xong; rời ô không
+gửi request; "Lấy lại bước cuối" với `x=-(7)/(2)` và `abs(x-1)=3` → ô hiện
+phân số / `|x-1|`, gửi lại hợp lệ; gõ khi đang chờ kiểm tra không đổi ô;
+chặn chunk mathlive → ô chữ hiện ra và thêm được bước; bước dài 118 ký tự ở
+390px → trang không cuộn ngang (KaTeX tự xuống dòng); điện thoại giả lập
+(cảm ứng) → bàn phím toán hiện, gõ `x−1=3 hoặc x−1=−3` → hợp lệ; desktop
+không hiện bàn phím.
+
 Script điều khiển Chrome nằm ngoài repo (`/tmp/ui-drive`), chưa thành skill
 của dự án.
 
@@ -209,6 +249,7 @@ của dự án.
 | Job chấm lại | `apps/api/src/services/courses/assignment_regrade_scheduler.py` |
 | Migration | `apps/api/migrations/versions/m4t5h6s7t8e9_add_math_steps_assignment_type.py` |
 | Giao diện | `apps/web/app/orgs/[orgslug]/dash/assignments/[assignmentuuid]/_components/TaskEditor/Subs/TaskTypes/TaskMathStepsObject.tsx` |
+| Ô nhập MathLive | `apps/web/app/orgs/[orgslug]/dash/assignments/[assignmentuuid]/_components/TaskEditor/Subs/TaskTypes/MathStepInput.tsx` |
 | Helper phía client | `apps/web/lib/assignments/mathSteps.ts` |
 | Test | `apps/api/src/tests/services/math_steps/`, `apps/web/tests/math-steps-stack.test.mjs` |
 
@@ -224,8 +265,16 @@ của dự án.
 - Đổi cấu hình chấm điểm của bài tập sẽ chấm lại mọi bài qua STACK ngay trong
   request của giáo viên; với lớp đông, request này có thể chậm.
 - Mới dịch tiếng Việt, tiếng Anh và tiếng Ả Rập; các ngôn ngữ khác hiện tiếng Anh.
-- Phương trình hiển thị cho học sinh vẫn theo cú pháp Maxima (`x^2`, `*`);
-  chỉ phần xem trước của giáo viên dùng KaTeX (phép chia hiển thị `a/b`).
+- Đề và các bước hiển thị bằng KaTeX nhưng phép chia vẫn là `a/b` (không
+  xếp phân số), nên `x=-(7)/(2)` hiện thành −(7)/(2); chuỗi KaTeX không đổi
+  được thì hiện chữ thô.
+- MathLive cố định ở 0.111.4 (chưa 1.0, API còn đổi giữa các bản nhỏ). Chunk
+  tải chậm khoảng 830 KB (224 KB gzip) cộng 296 KB font. Menu của MathLive
+  chưa dịch. Ô phương trình của giáo viên và đề bậc nhất vẫn là ô chữ.
+- Nếu MathLive không tải được, ô chữ dùng cú pháp Maxima nhưng lời hướng dẫn
+  vẫn nói về `/` và `|` (gõ `|x|` vào ô chữ sẽ bị từ chối).
+- Bàn phím toán mới thử trên điện thoại giả lập trong Chrome, chưa thử trên
+  máy thật (iOS/Android).
 - Chưa hỗ trợ phương trình vô tỉ (`sqrt(x+2)=x`): Maxima không giải được
   và EquivFirst không kiểm tra được, nên allowlist chặn.
 - Số thập phân được allowlist cho qua nhưng chưa kiểm thử với STACK.
@@ -268,3 +317,16 @@ của dự án.
 5. *Khoá phương trình (cùng commit).* Đổi phương trình khi đã có bài làm →
    400 `equation_locked` (mục 4), thay vì chấm lại mọi bài qua STACK.
 6. *Rate limit cho `stack_preview`* (mục 6).
+
+**2026-11-27: ô nhập MathLive cho học sinh (đề STACK)**
+
+1. *Khoá chuỗi MathLive → STACK* (test live `TestMathLiveStringsLive`): các
+   chuỗi ascii-math MathLive 0.111.4 cho ra đều được STACK nhận (mục 8).
+2. *`mathliveToMaxima`*: đổi `|…|` thành `abs(…)`, gộp khoảng trắng; thanh
+   không khớp được để nguyên cho server từ chối.
+3. *`MathStepInput`*: ô MathLive tải động, chỉ cho đề STACK ở màn hình học
+   sinh; Enter hoặc nút *Kiểm tra bước* mới gửi; tải lỗi thì dùng ô chữ cũ.
+   Không đổi API và dữ liệu lưu.
+4. *Hiển thị KaTeX* cho đề và các bước (cả đề bậc nhất).
+5. *Bàn phím toán* trên thiết bị cảm ứng, nhãn *hoặc*/*và* dịch vi/en/ar.
+6. *Lời hướng dẫn* mới cho học sinh (vi/en/ar).

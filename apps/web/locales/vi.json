@@ -9584,7 +9584,7 @@
             "degree_linear": "Bậc nhất",
             "preview_label": "Xem trước",
             "server_invalid": "Máy chủ từ chối phương trình này",
-            "instructions_stack": "Mỗi bước viết một phương trình tương đương rồi nhấn Enter. Dùng * cho phép nhân, ^ cho lũy thừa, sqrt(…) và abs(…), or/and giữa các điều kiện, ví dụ (x-1)*(x+4)=0. Kết thúc bằng đáp số, ví dụ x=1 or x=-4, x>2 and x<3, hoặc x=2 and y=1.",
+            "instructions_stack": "Nhập từng bước bằng bàn phím hoặc bàn phím toán, rồi nhấn Enter hoặc nút Kiểm tra bước. Gõ / để tạo phân số và nhấn → để ra khỏi mẫu số; gõ | để tạo trị tuyệt đối. Kết thúc bằng đáp số, ví dụ x=1 or x=-4, x>2 and x<3, hoặc x=2 and y=1.",
             "step_placeholder_stack": "Bước tiếp theo, ví dụ (x-1)*(x+4)=0",
             "valid_partial": "Bước hợp lệ. Tiếp tục cho đến khi ra đáp số.",
             "restore_failed": "Chưa kiểm tra lại được các bước đã lưu.",
