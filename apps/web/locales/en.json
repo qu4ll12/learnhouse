@@ -9590,6 +9590,8 @@
             "take_back": "Take back last step",
             "step_input_label": "Next step",
             "check_step": "Check step",
+            "kb_or": "or",
+            "kb_and": "and",
             "fix_last_hint": "Take back the last step to fix it.",
             "completed": "Solved: every step is valid",
             "example": "Example",

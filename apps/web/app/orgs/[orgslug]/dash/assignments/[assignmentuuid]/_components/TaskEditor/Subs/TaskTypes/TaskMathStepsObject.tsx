@@ -477,6 +477,7 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
                       readOnly={checking}
                       ariaLabel={tk('step_input_label')}
                       fallback={textStepInput}
+                      keyLabels={{ or: tk('kb_or'), and: tk('kb_and') }}
                     />
                     <button
                       type="button"

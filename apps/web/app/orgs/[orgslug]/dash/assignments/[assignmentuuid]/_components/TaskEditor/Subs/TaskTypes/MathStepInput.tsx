@@ -10,19 +10,34 @@ type MathStepInputProps = {
   readOnly: boolean
   ariaLabel: string
   fallback: React.ReactNode
+  keyLabels?: { or: string; and: string }
 }
+
+// The virtual keyboard is shared by every field on the page.
+let keyboardSet = false
+// No return key: a step is submitted with the "check step" button.
+const keyboardLayout = (k: { or: string; and: string }) => ({
+  rows: [
+    ['7', '8', '9', '+', '-', 'x', 'y', '[backspace]'],
+    ['4', '5', '6', '\\times', { label: '÷', insert: '\\frac{#@}{#?}' }, '#@^{#?}', '\\sqrt{#0}', '\\left|#0\\right|'],
+    ['1', '2', '3', '(', ')', '=', '<', '>'],
+    ['0', '.', '-', '\\le', '\\ge', { label: k.or, insert: '\\lor ' }, { label: k.and, insert: '\\land ' }, '[left]', '[right]'],
+  ],
+})
 
 // A MathLive field for one STACK step; it reports Maxima strings. MathLive
 // touches `window`, so it is imported in an effect; `fallback` shows until it
 // loads and stays if it fails to load.
-export default function MathStepInput({ value, onChange, onEnter, readOnly, ariaLabel, fallback }: MathStepInputProps) {
+export default function MathStepInput({
+  value, onChange, onEnter, readOnly, ariaLabel, fallback, keyLabels = { or: 'or', and: 'and' },
+}: MathStepInputProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const fieldRef = useRef<MathfieldElement | null>(null)
   const [ready, setReady] = useState(false)
   // The value the field holds, so only outside changes (clear, take back) are written into it.
   const shown = useRef('')
-  const handlers = useRef({ onChange, onEnter })
-  useEffect(() => { handlers.current = { onChange, onEnter } })
+  const handlers = useRef({ onChange, onEnter, keyLabels })
+  useEffect(() => { handlers.current = { onChange, onEnter, keyLabels } })
 
   useEffect(() => {
     let cancelled = false
@@ -47,7 +62,14 @@ export default function MathStepInput({ value, onChange, onEnter, readOnly, aria
         mf = new MathfieldElement()
         // Otherwise x^10 becomes x^1 0.
         mf.smartSuperscript = false
-        mf.className = 'w-full'
+        // The wrapper draws the focus ring.
+        mf.className = 'w-full outline-none'
+        // Shows only on touch devices.
+        mf.mathVirtualKeyboardPolicy = 'auto'
+        if (!keyboardSet) {
+          keyboardSet = true
+          window.mathVirtualKeyboard.layouts = [keyboardLayout(handlers.current.keyLabels)]
+        }
         mf.addEventListener('input', onInput)
         mf.addEventListener('keydown', onKeyDown)
         hostRef.current.appendChild(mf)
