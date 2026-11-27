@@ -9588,6 +9588,8 @@
             "instructions": "Write one equivalent equation per step and press Enter. Finish with x = … (or a statement like 0 = 4 / 0 = 0).",
             "step_placeholder": "Next step, e.g. 2x + 6 = 10",
             "take_back": "Take back last step",
+            "step_input_label": "Next step",
+            "check_step": "Check step",
             "fix_last_hint": "Take back the last step to fix it.",
             "completed": "Solved: every step is valid",
             "example": "Example",

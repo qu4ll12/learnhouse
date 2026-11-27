@@ -9568,6 +9568,8 @@
             "instructions": "Mỗi bước viết một phương trình tương đương rồi nhấn Enter. Kết thúc bằng x = … (hoặc 0 = 4 / 0 = 0).",
             "step_placeholder": "Bước tiếp theo, ví dụ 2x + 6 = 10",
             "take_back": "Lấy lại bước cuối",
+            "step_input_label": "Bước tiếp theo",
+            "check_step": "Kiểm tra bước",
             "fix_last_hint": "Lấy lại bước cuối để sửa.",
             "completed": "Đã giải xong: mọi bước đều hợp lệ",
             "example": "Ví dụ",

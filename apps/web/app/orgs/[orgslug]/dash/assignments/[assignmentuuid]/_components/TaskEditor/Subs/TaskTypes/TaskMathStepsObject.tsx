@@ -33,6 +33,7 @@ import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { applyManualGrade } from './applyManualGrade'
+import MathStepInput from './MathStepInput'
 
 // Step-by-step equation solving. Linear tasks use the MATHCDT checker; tasks
 // with checker_version stack_v1 (free-form equation, pilot) are checked by
@@ -322,6 +323,18 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
     })
   }
 
+  const textStepInput = (
+    <input
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addStep() } }}
+      readOnly={checking}
+      aria-label={tk('step_input_label')}
+      placeholder={tk(isStack ? 'step_placeholder_stack' : 'step_placeholder')}
+      className={`${answerInputClass} font-mono`}
+    />
+  )
+
   const stepList = (
     <ol className="flex flex-col gap-1.5">
       <li className="font-mono text-base text-neutral-900 px-3 py-2 rounded-lg bg-neutral-50">{contents.equation}</li>
@@ -452,15 +465,26 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
             )}
             {!answersLocked && (
               <div className="flex flex-col gap-2">
-                {canAddStep && (
-                  <input
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addStep() } }}
-                    readOnly={checking}
-                    placeholder={tk(isStack ? 'step_placeholder_stack' : 'step_placeholder')}
-                    className={`${answerInputClass} font-mono`}
-                  />
+                {canAddStep && !isStack && textStepInput}
+                {canAddStep && isStack && (
+                  <>
+                    <MathStepInput
+                      value={draft}
+                      onChange={setDraft}
+                      onEnter={addStep}
+                      readOnly={checking}
+                      ariaLabel={tk('step_input_label')}
+                      fallback={textStepInput}
+                    />
+                    <button
+                      type="button"
+                      onClick={addStep}
+                      disabled={checking || !draft.trim()}
+                      className="self-start px-3 py-1.5 text-sm font-semibold rounded-lg bg-neutral-900 text-white hover:bg-neutral-800 disabled:opacity-50"
+                    >
+                      {tk('check_step')}
+                    </button>
+                  </>
                 )}
                 {serviceError && (
                   <div role="alert" className="flex items-center gap-2 text-xs text-neutral-600">
