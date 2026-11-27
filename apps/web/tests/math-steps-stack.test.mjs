@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { maximaToTex, restoredChecks, stackPrevious } from "../lib/assignments/mathSteps.ts";
+import { mathliveToMaxima, maximaToTex, restoredChecks, stackPrevious } from "../lib/assignments/mathSteps.ts";
 
 describe("stack chain", () => {
   test("previous carries the equation and every earlier step", () => {
@@ -70,5 +70,25 @@ describe("maximaToTex", () => {
     expect(maximaToTex("x+1)=2")).toBeNull();
     expect(maximaToTex("x^=2")).toBeNull();
     expect(maximaToTex("x:1")).toBeNull();
+  });
+});
+
+describe("mathliveToMaxima", () => {
+  test("passes STACK-ready ascii-math through", () => {
+    expect(mathliveToMaxima("((x-1))/((x+2))=3")).toBe("((x-1))/((x+2))=3");
+    expect(mathliveToMaxima("x=2 or x=3")).toBe("x=2 or x=3");
+    expect(mathliveToMaxima("x^(10)=1")).toBe("x^(10)=1");
+  });
+  test("normalises whitespace", () => {
+    expect(mathliveToMaxima("  -2 *  x=7 ")).toBe("-2 * x=7");
+  });
+  test("turns |...| into abs(...)", () => {
+    expect(mathliveToMaxima("|x-1|=3")).toBe("abs(x-1)=3");
+    expect(mathliveToMaxima("2|x|=4")).toBe("2abs(x)=4");
+    expect(mathliveToMaxima("|x|+|y|=1")).toBe("abs(x)+abs(y)=1");
+    expect(mathliveToMaxima("||x|-1|=2")).toBe("abs(abs(x)-1)=2");
+  });
+  test("leaves an unmatched bar for the server to reject", () => {
+    expect(mathliveToMaxima("|x-1=3")).toBe("|x-1=3");
   });
 });

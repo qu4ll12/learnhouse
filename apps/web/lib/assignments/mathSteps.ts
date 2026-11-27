@@ -114,3 +114,24 @@ export function maximaToTex(src: string): string | null {
   const out = seq()
   return out !== null && i === tokens.length ? out : null
 }
+
+// Maxima step string from MathLive's getValue('ascii-math'). Everything except
+// |…| is already STACK syntax, so only bars become abs(…). A bar opens after an
+// operator, "(", a relation, "," or another opening bar (or when none is open)
+// and closes otherwise; unbalanced bars are left for the server to reject.
+export function mathliveToMaxima(ascii: string): string {
+  const text = ascii.replace(/\s+/g, ' ').trim()
+  let out = ''
+  let open = 0
+  for (const ch of text) {
+    if (ch !== '|') {
+      out += ch
+      continue
+    }
+    // An opening bar was emitted as "abs(", so it counts as "(" here.
+    const opens = !open || /[-+*/^(=<>,]$/.test(out.trimEnd())
+    out += opens ? 'abs(' : ')'
+    open += opens ? 1 : -1
+  }
+  return open ? text : out
+}
