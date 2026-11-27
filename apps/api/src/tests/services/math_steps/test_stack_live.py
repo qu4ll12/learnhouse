@@ -339,3 +339,28 @@ class TestFreeFormLive:
         assert (await flow.save(task, _CHAINS["abs"][1])).status_code == 200
         assert (await flow.submit())["submission_status"] == "GRADED"
         assert (await flow.task_submission(task))["grade"] == _MAX
+
+
+# Exact ascii-math strings MathLive 0.111.4 emits (after mathliveToMaxima);
+# if STACK stops accepting them, the student input breaks.
+_MATHLIVE_CHAINS = {
+    "implicit_and_paren_power": ("x^2-4*x+1=0",
+        ["x^2-4x+4=3", "(x-2)^(2)=3", "x-2=sqrt(3) or x-2=-sqrt(3)", "x=2+sqrt(3) or x=2-sqrt(3)"]),
+    "fractions": ("(x-1)/(x+2)=3", ["((x-1))/((x+2))=3", "x-1=3(x+2)", "-2 * x=7", "x=-(7)/(2)"]),
+    "negative_fraction_answer": ("2*x+1=0", ["2x=-1", "x=-(1)/(2)"]),
+    "implicit_product_inequality": ("x^2-5*x+6<0", ["(x-2)(x-3)<0", "x>2 and x<3"]),
+    "abs_after_conversion": ("abs(x-1)=3", ["x-1=3 or x-1=-3", "x=4 or x=-2"]),
+}
+
+
+@pytest.mark.usefixtures("stack_url")
+class TestMathLiveStringsLive:
+    @pytest.mark.parametrize("name", list(_MATHLIVE_CHAINS))
+    async def test_mathlive_output_is_accepted(self, name):
+        problem, steps = _MATHLIVE_CHAINS[name]
+        result = await stack_v1.grade_stack_steps(problem, steps)
+        assert (result.status, result.terminal) == ("valid", True), result
+
+    async def test_braced_power_is_valid(self):
+        result = await stack_v1.grade_stack_steps("x^10-1=0", ["x^(10)=1"])
+        assert (result.status, result.terminal) == ("valid", False)
