@@ -1953,6 +1953,18 @@ async def preview_stack_equation(
     except StackConfigurationError as exc:
         return {"status": "invalid", "reason": exc.code, "message": str(exc),
                 "params": exc.params, "solution": None}
+    # Only the STACK solve is costly; it shares the per-worker STACK slots with learners.
+    is_allowed, _count, retry_after = check_rate_limit(
+        key=f"stack_preview:{resolve_acting_user_id(current_user)}",
+        max_attempts=STACK_CHECKS_PER_MINUTE,
+        window_seconds=60,
+    )
+    if not is_allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many equation previews. Please wait a moment and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
     try:
         solved = await solve_stack_equation(equation)
     except StackTechnicalError as exc:

@@ -586,13 +586,14 @@ class TestStackSolveOutcomes:
 
 class TestStackPreview:
     @pytest.fixture(autouse=True)
-    async def _parent(self, db, org, course, chapter, activity):
+    async def _parent(self, db, org, course, chapter, activity, admin_user):
         await _create_parent_assignment(db, org, course, chapter, activity)
+        self.user = admin_user
 
     async def _preview(self, db, equation):
         with patch(_AUTH, new_callable=AsyncMock):
             return await preview_stack_equation(
-                None, "assignment_stack_config_test", equation, None, db
+                None, "assignment_stack_config_test", equation, self.user, db
             )
 
     async def test_returns_the_solve_result(self, db, stack_solve):
@@ -621,6 +622,26 @@ class TestStackPreview:
             "status": "check_failed", "reason": "checker_unavailable", "message": "STACK is busy",
             "params": {}, "solution": None
         }
+
+    async def test_stack_solves_are_rate_limited_per_teacher(self, db, stack_solve, admin_user):
+        from src.services.courses.activities.assignments import STACK_CHECKS_PER_MINUTE as limit
+        from src.tests.services.math_steps.test_check_step_rate_limit import _fake_limiter
+
+        stack_solve.return_value = stack_v1.StackSolve("ok", None, "[x = 2]")
+        with patch(_AUTH, new_callable=AsyncMock), patch(
+            "src.services.courses.activities.assignments.check_rate_limit",
+            side_effect=_fake_limiter(),
+        ) as limiter:
+            for _i in range(limit):
+                await preview_stack_equation(None, "assignment_stack_config_test", "x-2=0", admin_user, db)
+            # Allowlist rejections never reach STACK, so they are not counted.
+            await preview_stack_equation(None, "assignment_stack_config_test", "2x=4", admin_user, db)
+            with pytest.raises(HTTPException) as error:
+                await preview_stack_equation(None, "assignment_stack_config_test", "x-2=0", admin_user, db)
+        assert error.value.status_code == 429
+        assert error.value.headers == {"Retry-After": "42"}
+        assert stack_solve.await_count == limit
+        assert {c.kwargs["key"] for c in limiter.call_args_list} == {f"stack_preview:{admin_user.id}"}
 
     async def test_requires_task_update_permission(self, db, stack_solve):
         with patch(

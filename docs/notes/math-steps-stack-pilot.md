@@ -110,6 +110,7 @@ cho client API.
 - `solution` là chuỗi Maxima, ví dụ `[x = 2-sqrt(3),x = sqrt(3)+2]`,
   `[2 < x,x < 3]`, `[x = 4] or [x = -2]`, `[x = 2,y = 1]`, `emptyset`.
 - STACK chưa cấu hình, lỗi hoặc bận → `check_failed` (HTTP 200).
+- Gọi quá 30 lần giải mỗi phút → 429 kèm `Retry-After` (mục 6).
 
 **Tạo/sửa task**: server kiểm tra cấu hình:
 
@@ -139,6 +140,10 @@ cho client API.
 
 - **Rate limit**: tối đa 30 lần kiểm tra STACK mỗi phút cho mỗi học sinh;
   vượt thì trả 429 kèm `Retry-After`. Đề bậc nhất không bị giới hạn.
+  `stack_preview` có giới hạn riêng: 30 lần giải mỗi phút cho mỗi giáo viên
+  (key `stack_preview:{user}`, không dùng chung với học sinh). Lượt bị
+  allowlist từ chối không gọi STACK nên không bị tính. Giao diện hiện 429 như
+  `check_failed` (giáo viên bấm *Xem trước* lại sau).
 - **Giới hạn số lượt gọi STACK cùng lúc**: tối đa `STACK_MAX_CONCURRENCY`
   (mặc định 10) lượt mỗi worker API. Khi đầy, kiểm tra bước báo lỗi dịch vụ
   ngay thay vì xếp hàng; chấm bài thì chờ tối đa 8 giây để có chỗ. Mục đích:
@@ -180,8 +185,18 @@ cd ../web && bun test --isolate ./tests/math-steps-stack.test.mjs
 
 Test live bị bỏ qua nếu không đặt `STACK_LIVE_URL`. Đã kiểm tra thêm trên
 máy local: migration trên Postgres thật, khoá Redis, rate limit với Redis
-thật, và giao diện tiếng Việt ở màn hình rộng 390px và desktop bằng trình
-duyệt.
+thật (pilot bậc hai), và giao diện tiếng Việt ở màn hình rộng 390px và
+desktop bằng Chrome (sau khi chuyển sang phương trình tự do):
+
+- giáo viên: xem trước `x^2-4*x+1=0` (ok, KaTeX), `x^2+1=0` (không có nghiệm
+  thực), `x=3` và `2x+1=5` (bị từ chối, lý do tiếng Việt); lưu `abs(x-1)=3`;
+  đổi phương trình khi đã có bài làm → bị khoá;
+- học sinh: bước sai → "Lấy lại bước cuối" → giải xong; tải lại trang thấy
+  đủ các bước; mở lại chuỗi sai chỉ đánh dấu bước sai đầu tiên; nộp bài →
+  `GRADED`, 200/200.
+
+Script điều khiển Chrome nằm ngoài repo (`/tmp/ui-drive`), chưa thành skill
+của dự án.
 
 ## 10. File chính
 
@@ -223,6 +238,33 @@ duyệt.
 - Đề gây lỗi Maxima (ví dụ chia cho biểu thức bằng 0) trả về như STACK lỗi
   (`check_failed`/503), không có lý do rõ.
 - Với hệ phi tuyến, một nghiệm có phần ảo ở một biến vẫn có thể hiện `ok`.
-- `stack_preview` không có rate limit riêng (chỉ giáo viên gọi, dùng chung
-  giới hạn số lượt gọi STACK cùng lúc).
+- Giáo viên chỉ biết phương trình bị khoá (`equation_locked`) khi bấm *Lưu*;
+  ô nhập chưa bị vô hiệu hoá sẵn. Bài đã chấm trước khi có khoá giữ nguyên điểm.
+- Rate limit của `stack_preview` chưa thử với Redis thật và chưa có thông báo
+  riêng trên giao diện (hiện như lỗi dịch vụ).
+- Chưa kiểm tra giao diện tiếng Ả Rập.
 - Tool AI chỉ tạo được đề bậc nhất.
+
+## 12. Nhật ký thay đổi
+
+**2026-11-26: mở rộng từ bậc hai sang phương trình tự do**
+
+1. *Thử trên STACK local (không sửa code).* Template cũ chấm đúng 6/7 dạng
+   (bậc hai nghiệm vô tỉ, ẩn ở mẫu, trị tuyệt đối, bất phương trình bậc nhất
+   và bậc hai, hệ hai phương trình); phương trình căn thì không, vì
+   `EquivFirst` đòi mọi bước tương đương. Phát hiện: học sinh không gõ được
+   `nounor`/`nounand`; `EqualComAss` khắt khe về cách viết đáp số;
+   `x=%i or x=-%i` lọt qua.
+2. *Thử bỏ đáp án giáo viên.* `ta:[đề]` đủ cho `EquivFirst`; vị từ "đã giải
+   xong" đúng 15/15 trường hợp và chặn được nghiệm phức. Khi tạo đề,
+   `fourier_elim` rồi `solve` giải được 7/8 đề.
+3. *Bước 1 (commit `8e1e828a1`).* Giáo viên gõ phương trình tự do (allowlist ở
+   server, mục 3); bỏ a, b, c và đáp án giáo viên; thêm `stack_preview`; đề
+   cũ vẫn chạy, không cần migration.
+4. *Kiểm tra trên Chrome và sửa lỗi (cùng commit).* Lý do từ chối trả về dạng
+   mã và được dịch vi/en/ar thay vì câu tiếng Anh; mở lại chuỗi sai không còn
+   đánh dấu ✓ cho mọi bước trước dòng cuối mà tìm bước sai đầu tiên (mục 2);
+   nhãn ô phương trình gắn với ô nhập.
+5. *Khoá phương trình (cùng commit).* Đổi phương trình khi đã có bài làm →
+   400 `equation_locked` (mục 4), thay vì chấm lại mọi bài qua STACK.
+6. *Rate limit cho `stack_preview`* (mục 6).
