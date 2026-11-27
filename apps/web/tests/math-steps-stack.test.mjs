@@ -64,6 +64,11 @@ describe("maximaToTex", () => {
     expect(maximaToTex("emptyset")).toBe("\\varnothing ");
   });
 
+  test("maximaToTex renders MathLive-shaped steps", () => {
+    for (const s of ["((x-1))/((x+2))=3", "x=-(7)/(2)", "-2 * x=7", "x^(10)=1", "(x-2)(x-3)<0", "2abs(x)=4"])
+      expect(maximaToTex(s)).not.toBeNull();
+  });
+
   test("falls back to raw text on anything unexpected", () => {
     expect(maximaToTex("x=\\href{a}{b}")).toBeNull();
     expect(maximaToTex("(x+1=2")).toBeNull();

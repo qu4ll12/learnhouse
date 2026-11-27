@@ -337,7 +337,9 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
 
   const stepList = (
     <ol className="flex flex-col gap-1.5">
-      <li className="font-mono text-base text-neutral-900 px-3 py-2 rounded-lg bg-neutral-50">{contents.equation}</li>
+      <li className="text-base text-neutral-900 px-3 py-2 rounded-lg bg-neutral-50 overflow-x-auto max-w-full">
+        <MaximaMath value={contents.equation} />
+      </li>
       {steps.map((step, i) => {
         const c = checks[i]
         const style = c ? STATUS_STYLE[c.status] : null
@@ -345,7 +347,7 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
           <li key={i} className="flex flex-col gap-0.5 px-3 py-2 rounded-lg border border-neutral-100">
             <div className="flex items-center gap-2">
               <span className="text-neutral-400 font-mono">⇔</span>
-              <span className="font-mono text-base text-neutral-900 flex-1 min-w-0 break-all">{step}</span>
+              <span className="text-base text-neutral-900 flex-1 min-w-0 max-w-full overflow-x-auto"><MaximaMath value={step} /></span>
               {style && <style.Icon size={18} weight="fill" className={style.className} />}
             </div>
             {c && c.status !== 'valid' && (
