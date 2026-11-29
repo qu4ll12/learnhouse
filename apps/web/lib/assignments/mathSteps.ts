@@ -70,7 +70,6 @@ const TEX_OPS: Record<string, string> = { '<=': '\\le ', '>=': '\\ge ', '#': '\\
 
 // TeX for a Maxima expression (the teacher's equation or STACK's solution), or
 // null when it contains anything else, so callers fall back to the raw text.
-// shortcut: a/b stays inline instead of \frac; upgrade if teachers ask for stacked fractions.
 export function maximaToTex(src: string): string | null {
   const tokens: string[] = []
   const re = /\s*(\d+(?:\.\d+)?|%?[A-Za-z_]\w*|<=|>=|[-+*/^()=<>#,[\]])/y
@@ -82,27 +81,69 @@ export function maximaToTex(src: string): string | null {
   }
   let i = 0
   const word = (t: string) => TEX_WORDS[t] ?? (t.length === 1 || /^\d/.test(t) ? t : `\\mathrm{${t}}`)
+  // TeX of a "(…)", sqrt(…) or abs(…) whose opening token t was just read; bare is
+  // a "(…)" group's content with all redundant outer parens dropped (for \frac arguments).
+  let sole = ''
+  function call(t: string): { tex: string; bare: string | null } | null {
+    if (t !== '(') i++
+    const inner = group()
+    if (inner === null) return null
+    if (t === 'sqrt') return { tex: `\\sqrt{${inner}}`, bare: null }
+    if (t === 'abs') return { tex: `\\left|${inner}\\right|`, bare: null }
+    return { tex: `\\left(${inner}\\right)`, bare: sole }
+  }
+  const isCall = (t: string) => t === '(' || ((t === 'sqrt' || t === 'abs') && tokens[i] === '(')
+  function exponent(): string | null {
+    const next = tokens[i++]
+    return next === '(' ? group() : next && /^[\w%]/.test(next) ? word(next) : null
+  }
+  // The single operand right of "/": a call or word, with any ^exponents.
+  function operand(): string | null {
+    const t = tokens[i++]
+    const head = t !== undefined && isCall(t) ? call(t) : t !== undefined && /^[\w%]/.test(t) ? { tex: word(t), bare: null } : null
+    if (!head) return null
+    let { tex, bare } = head
+    while (tokens[i] === '^') {
+      i++
+      const e = exponent()
+      if (e === null) return null
+      tex += `^{${e}}`
+      bare = null
+    }
+    return bare ?? tex
+  }
   // Everything up to the ")" closing the current group, or the end.
+  // "/" takes only the operand on each side (a*b/c is a·(b/c), equal to (a*b)/c) and
+  // chains left to right, so 1/2/3 is \frac{\frac{1}{2}}{3}.
   function seq(): string | null {
     let out = ''
+    let start = -1 // offset in out of the last operand, -1 when the last piece is an operator
+    let bare: string | null = null // that operand without its parens, when it is a plain "(…)"
     while (i < tokens.length && tokens[i] !== ')') {
       const t = tokens[i++]
-      if (t === '(' || ((t === 'sqrt' || t === 'abs') && tokens[i] === '(')) {
-        if (t !== '(') i++
-        const inner = group()
-        if (inner === null) return null
-        out += t === 'sqrt' ? `\\sqrt{${inner}}` : t === 'abs' ? `\\left|${inner}\\right|` : `\\left(${inner}\\right)`
+      if (t === '/') {
+        const den = start < 0 ? null : operand()
+        if (den === null) return null
+        out = `${out.slice(0, start)}\\frac{${bare ?? out.slice(start)}}{${den}}`
+        bare = null
+      } else if (isCall(t)) {
+        const c = call(t)
+        if (c === null) return null
+        start = out.length
+        bare = c.bare
+        out += c.tex
       } else if (t === '^') {
-        const next = tokens[i++]
-        const exponent = next === '(' ? group() : next && /^[\w%]/.test(next) ? word(next) : null
-        if (exponent === null) return null
-        out += `^{${exponent}}`
-      } else if (t === '*') {
-        out += /^[\d.]/.test(tokens[i] ?? '') ? '\\cdot ' : ''
+        const e = exponent()
+        if (e === null) return null
+        bare = null
+        out += `^{${e}}`
       } else {
-        out += TEX_OPS[t] ?? (/^[\w%]/.test(t) ? word(t) : t)
+        start = /^[\w%]/.test(t) ? out.length : -1
+        bare = null
+        out += t === '*' ? (/^[\d.]/.test(tokens[i] ?? '') ? '\\cdot ' : '') : TEX_OPS[t] ?? (/^[\w%]/.test(t) ? word(t) : t)
       }
     }
+    sole = start === 0 && bare !== null ? bare : out
     return out
   }
   function group(): string | null {

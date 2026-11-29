@@ -51,11 +51,26 @@ describe("stack chain", () => {
 describe("maximaToTex", () => {
   test("renders the supported equation types", () => {
     expect(maximaToTex("x^2-5*x+6=0")).toBe("x^{2}-5x+6=0");
-    expect(maximaToTex("x^2/(x-1)=1/(x-1)")).toBe("x^{2}/\\left(x-1\\right)=1/\\left(x-1\\right)");
+    expect(maximaToTex("x^2/(x-1)=1/(x-1)")).toBe("\\frac{x^{2}}{x-1}=\\frac{1}{x-1}");
     expect(maximaToTex("abs(x-1)=3")).toBe("\\left|x-1\\right|=3");
     expect(maximaToTex("-2*x>=4")).toBe("-2x\\ge 4");
     expect(maximaToTex("x+y=3 and x-y=1")).toBe("x+y=3\\ \\text{and}\\ x-y=1");
     expect(maximaToTex("x^10=2*3")).toBe("x^{10}=2\\cdot 3");
+  });
+
+  test("renders / as a stacked \\frac of the adjacent operands", () => {
+    expect(maximaToTex("x=-(7)/(2)")).toBe("x=-\\frac{7}{2}");
+    expect(maximaToTex("x=-(7)/(2)")).not.toContain("/");
+    expect(maximaToTex("((x-1))/((x+2))=3")).toBe("\\frac{x-1}{x+2}=3");
+    expect(maximaToTex("(x^2-1)/(x-1)=0")).toBe("\\frac{x^{2}-1}{x-1}=0");
+    expect(maximaToTex("1/2/3")).toBe("\\frac{\\frac{1}{2}}{3}");
+    expect(maximaToTex("sqrt(x)/2")).toBe("\\frac{\\sqrt{x}}{2}");
+    expect(maximaToTex("(x+1)^2/x^2")).toBe("\\frac{\\left(x+1\\right)^{2}}{x^{2}}");
+    expect(maximaToTex("2*x/3")).toBe("2\\frac{x}{3}");
+  });
+
+  test("/ without both operands is not renderable", () => {
+    for (const s of ["x=/2", "x/=2", "/2", "2/"]) expect(maximaToTex(s)).toBeNull();
   });
 
   test("renders Maxima solutions", () => {
