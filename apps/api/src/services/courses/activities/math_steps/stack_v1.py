@@ -264,36 +264,40 @@ def _check_learner_cost(line: str, problem: str) -> None:
     """Reject input Maxima can make arbitrarily expensive (huge powers, factorials, bignums).
 
     Only `^N` / `^(N)` with N in 0..10 is allowed, powers of powers nest at most
-    MAX_LEARNER_POWER_DEPTH deep, and numbers have at most MAX_LEARNER_DIGITS digits.
+    MAX_LEARNER_POWER_DEPTH deep with an effective exponent of at most MAX_LEARNER_POWER,
+    and numbers have at most MAX_LEARNER_DIGITS digits.
     The teacher problem is exempt: its own allowlist already bounded it."""
     if line.replace(" ", "") == problem.replace(" ", ""):
         return
     error = StackStudentInputError("STACK answer is too expensive to check")
     if "!" in line or "**" in line or re.search(r"\d{%d}" % (MAX_LEARNER_DIGITS + 1), line):
         raise error
-    groups, after_group, i = [0], 0, 0  # max power depth per open paren; depth of a just-closed group
+    # Per open paren: (power depth, effective exponent) of the worst power inside it. The
+    # effective exponent of a nested power is the product of the exponents along its chain.
+    groups, after_group, i = [(0, 0)], (0, 0), 0  # after_group: the group just closed
     while i < len(line):
         char = line[i]
         if char == "(":
-            groups.append(0)
+            groups.append((0, 0))
         elif char == ")":
-            after_group = groups.pop() if len(groups) > 1 else 0
-            groups[-1] = max(groups[-1], after_group)
+            after_group = groups.pop() if len(groups) > 1 else (0, 0)
+            groups[-1] = tuple(map(max, groups[-1], after_group))
             i += 1
             continue
         elif char == "^":
             match = _EXPONENT.match(line, i + 1)
             if not match or int(match[1] or match[2]) > MAX_LEARNER_POWER or re.match(r"\s*\^", line[match.end():]):
                 raise error
-            depth = after_group + 1
-            if depth > MAX_LEARNER_POWER_DEPTH:
+            depth = after_group[0] + 1
+            effective = max(int(match[1] or match[2]), 1) * max(after_group[1], 1)
+            if depth > MAX_LEARNER_POWER_DEPTH or effective > MAX_LEARNER_POWER:
                 raise error
-            groups[-1] = max(groups[-1], depth)
+            groups[-1] = tuple(map(max, groups[-1], (depth, effective)))
             i = match.end()
-            after_group = 0
+            after_group = (0, 0)
             continue
         if char != " ":
-            after_group = 0
+            after_group = (0, 0)
         i += 1
 
 
