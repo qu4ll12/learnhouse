@@ -64,6 +64,8 @@ class StackCheck:
 
 _TOKEN = re.compile(r"[0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z_0-9]*|<=|>=|[=<>+\-*/^()]")
 _RELATIONS = ("=", "<", ">", "<=", ">=")
+_LEARNER_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+_LEARNER_IDENTIFIERS = frozenset({"x", "y", "sqrt", "abs", "and", "or"})
 
 
 def validate_stack_equation(equation) -> None:
@@ -244,6 +246,11 @@ def _validate_line(line, *, problem: bool = False) -> str:
     ):
         error = StackConfigurationError if problem else StackStudentInputError
         raise error("Each STACK answer must be one non-empty bounded line")
+    # Same alphabet as the teacher problem: blocks Maxima constants (inf, und, %pi) and costly functions.
+    if not problem and (
+        "%" in line or not _LEARNER_IDENTIFIERS.issuperset(_LEARNER_IDENTIFIER.findall(line))
+    ):
+        raise StackStudentInputError("STACK answers may only use x, y, sqrt, abs, and, or")
     return line
 
 
@@ -282,7 +289,8 @@ def validate_stack_submission(contents, submission) -> tuple[str, ...]:
 # and/or tree is flattened with subst. No single quotes: it sits in a YAML single-quoted string.
 _SOLVED_FORM = (
     "vs:listofvars(first(ta)); lo:[op(p nounor q),op(p nounand q)]; "
-    "rc(e):=is(listofvars(e)=[]) and freeof(%i,e) and is(ev(imagpart(rectform(e)),simp)=0); "
+    "rc(e):=is(listofvars(e)=[]) and freeof(%i,e) and freeof(inf,e) and freeof(minf,e) and "
+    "freeof(infinity,e) and freeof(und,e) and freeof(ind,e) and is(ev(imagpart(rectform(e)),simp)=0); "
     'leaf(e):=not atom(e) and member(op(e),["=","<",">","<=",">="]) and '
     '((member(lhs(e),vs) and rc(rhs(e))) or (op(e)#"=" and member(rhs(e),vs) and rc(lhs(e)))); '
     'sa:last(ans1); L:flatten([subst("[",lo[2],subst("[",lo[1],sa))]); ok:every(leaf,L);'

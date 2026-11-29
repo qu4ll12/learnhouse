@@ -364,3 +364,23 @@ class TestMathLiveStringsLive:
     async def test_braced_power_is_valid(self):
         result = await stack_v1.grade_stack_steps("x^10-1=0", ["x^(10)=1"])
         assert (result.status, result.terminal) == ("valid", False)
+
+
+@pytest.mark.usefixtures("stack_url")
+class TestMaximaConstantsLive:
+    @pytest.mark.parametrize(
+        "problem,line", [("2*x+3=7", "x=inf"), ("x^2-5*x+6=0", "x=minf")]
+    )
+    async def test_special_constants_get_no_credit(self, problem, line):
+        result = await stack_v1.grade_stack_steps(problem, [line])
+        assert (result.status, result.terminal) != ("valid", True), result
+
+    @pytest.mark.parametrize("line", ["x=inf", "x=minf", "x=infinity", "x=und", "x=ind"])
+    async def test_solved_form_predicate_rejects_constants_on_its_own(self, line):
+        # Bypasses the learner-line allowlist to exercise the STACK-side defense.
+        result = await stack_v1._grade_lines("2*x+3=7", (line,), wait_for_slot=True)
+        assert result.terminal is False, result
+
+    async def test_correct_chain_still_full_marks(self):
+        result = await stack_v1.grade_stack_steps("2*x+3=7", ["2*x=4", "x=2"])
+        assert (result.status, result.terminal) == ("valid", True)

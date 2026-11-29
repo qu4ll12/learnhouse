@@ -829,3 +829,28 @@ class TestStackConcurrencyCap:
         _install_stack_response(monkeypatch, _OK)
         result = await stack_v1.check_stack_step(_EQ, _EQ, "x=2")
         assert result.status == "valid"
+
+
+_SPECIAL_CONSTANT_LINES = [
+    "x=inf", "x=minf", "x=infinity", "x=und", "x=ind", "x=zeroa", "x=zerob",
+    "x=%pi", "x=%i", "x=binomial(9,4)",
+]
+
+
+class TestLearnerIdentifierAllowlist:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("line", _SPECIAL_CONSTANT_LINES)
+    async def test_out_of_alphabet_lines_are_unsupported_without_calling_stack(
+        self, monkeypatch, line
+    ):
+        seen = _install_stack_response(monkeypatch, {})
+        assert await stack_v1.grade_stack_steps("2*x+3=7", [line]) == stack_v1.StackCheck("unsupported")
+        assert await stack_v1.check_stack_step("2*x+3=7", "2*x+3=7", line) == stack_v1.StackCheck("unsupported")
+        assert seen == []
+
+    @pytest.mark.parametrize(
+        "line",
+        ["2x=4", "x=sqrt(3)", "abs(x-1)=3", "x=2 or x=3", "x>2 and x<3", "(x-2)(x-3)=0", "3(x+2)=y"],
+    )
+    def test_normal_lines_pass(self, line):
+        assert stack_v1._validate_line(line) == line
