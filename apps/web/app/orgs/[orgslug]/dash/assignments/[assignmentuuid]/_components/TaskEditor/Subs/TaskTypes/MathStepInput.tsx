@@ -10,6 +10,7 @@ type MathStepInputProps = {
   readOnly: boolean
   ariaLabel: string
   fallback: React.ReactNode
+  onLoad?: () => void
   keyLabels?: { or: string; and: string }
 }
 
@@ -29,15 +30,15 @@ const keyboardLayout = (k: { or: string; and: string }) => ({
 // touches `window`, so it is imported in an effect; `fallback` shows until it
 // loads and stays if it fails to load.
 export default function MathStepInput({
-  value, onChange, onEnter, readOnly, ariaLabel, fallback, keyLabels = { or: 'or', and: 'and' },
+  value, onChange, onEnter, readOnly, ariaLabel, fallback, onLoad, keyLabels = { or: 'or', and: 'and' },
 }: MathStepInputProps) {
   const hostRef = useRef<HTMLDivElement>(null)
   const fieldRef = useRef<MathfieldElement | null>(null)
   const [ready, setReady] = useState(false)
   // The value the field holds, so only outside changes (clear, take back) are written into it.
   const shown = useRef('')
-  const handlers = useRef({ onChange, onEnter, keyLabels })
-  useEffect(() => { handlers.current = { onChange, onEnter, keyLabels } })
+  const handlers = useRef({ onChange, onEnter, onLoad, keyLabels })
+  useEffect(() => { handlers.current = { onChange, onEnter, onLoad, keyLabels } })
 
   useEffect(() => {
     let cancelled = false
@@ -77,6 +78,7 @@ export default function MathStepInput({
         mf.inlineShortcuts = { ...mf.inlineShortcuts, abs: '\\left|#?\\right|' }
         fieldRef.current = mf
         setReady(true)
+        handlers.current.onLoad?.()
       } catch {
         // Keep the fallback.
       }

@@ -122,6 +122,8 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
   const [initialSteps, setInitialSteps] = useState<string[]>([])
   const [checks, setChecks] = useState<(StepCheck | null)[]>([])
   const [draft, setDraft] = useState('')
+  // Stays false while MathLive loads or if it fails, so the text-input instructions show.
+  const [mathLiveLoaded, setMathLiveLoaded] = useState(false)
   const [checking, setChecking] = useState(false)
   // Once the learner edits, stop re-hydrating from the server (same guard as
   // the other task types) so a late response can't clobber their work.
@@ -458,7 +460,7 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
 
         {view === 'student' && (
           <>
-            <p className="text-sm text-neutral-600">{tk(isStack ? 'instructions_stack' : 'instructions')}</p>
+            <p className="text-sm text-neutral-600">{tk(!isStack ? 'instructions' : mathLiveLoaded ? 'instructions_stack' : 'instructions_stack_text')}</p>
             {stepList}
             {completed && (
               <div className="flex items-center gap-1.5 text-sm font-semibold text-emerald-700">
@@ -477,6 +479,7 @@ function TaskMathStepsObject({ view, assignmentTaskUUID, user_id, onGraded }: Ta
                       readOnly={checking}
                       ariaLabel={tk('step_input_label')}
                       fallback={textStepInput}
+                      onLoad={() => setMathLiveLoaded(true)}
                       keyLabels={{ or: tk('kb_or'), and: tk('kb_and') }}
                     />
                     <button
