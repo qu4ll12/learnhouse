@@ -854,3 +854,36 @@ class TestLearnerIdentifierAllowlist:
     )
     def test_normal_lines_pass(self, line):
         assert stack_v1._validate_line(line) == line
+
+
+_HEAVY_LINES = [
+    "x=2^(2^30)", "x=9^9^9", "x=2^1000000", "x=9**99999999", "x=9^^999999", "x=9999!",
+    "x=((((9^10)^10)^10)^10)^10", "x=(((9^10)^10)^10)", "x=9^x", "x=9^(-1)", "x=9^(1/2)",
+    "x=9^11", "x=9 ^ 2 ^ 2", "x=9^2.5", "x=" + "9" * 1000 + "^10", "x=((" + "9" * 1000 + "^10)^10)",
+    "x=" + "9" * 21,
+]
+_CHEAP_LINES = [
+    "(x-2)^2=3", "(x-2)^(2)=3", "x^(10)=1", "x^2-4x+4=3", "((x-1))/((x+2))=3", "x=-(7)/(2)",
+    "-2 * x=7", "x-2=sqrt(3) or x-2=-sqrt(3)", "(x-2)(x-3)<0", "x>2 and x<3", "x^2-5*x+6=0",
+    "((x^2+1)^2)=3", "x=" + "9" * 20, "x = 0.5 ^ 10", "x^ ( 2 )=4",
+]
+
+
+class TestLearnerCostLimits:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("line", _HEAVY_LINES)
+    async def test_heavy_lines_are_unsupported_without_calling_stack(self, monkeypatch, line):
+        seen = _install_stack_response(monkeypatch, {})
+        assert await stack_v1.grade_stack_steps("2*x+3=7", [line]) == stack_v1.StackCheck("unsupported")
+        assert await stack_v1.check_stack_step("2*x+3=7", "2*x+3=7", line) == stack_v1.StackCheck("unsupported")
+        assert await stack_v1.check_stack_step("2*x+3=7", "2*x+3=7\n" + line, "x=2") == stack_v1.StackCheck("unsupported")
+        assert seen == []
+
+    @pytest.mark.parametrize("line", _CHEAP_LINES)
+    def test_ordinary_lines_pass(self, line):
+        assert stack_v1._validate_step_lines("2*x+3=7", [line]) == (line,)
+
+    def test_teacher_problem_is_exempt_from_the_limits(self):
+        problem = "x^2 + y = 0 and (((x^2+1)^2)^2)^2 = 1"
+        assert stack_v1._validate_step_lines(problem, [problem.replace(" ", "")]) == (problem.replace(" ", ""),)
+        assert stack_v1._live_lines(problem, problem, "x=2") == ("x=2",)

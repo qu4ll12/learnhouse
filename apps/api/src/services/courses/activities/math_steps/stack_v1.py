@@ -254,6 +254,49 @@ def _validate_line(line, *, problem: bool = False) -> str:
     return line
 
 
+_EXPONENT = re.compile(r"\s*(?:(\d+)|\(\s*(\d+)\s*\))(?![\d.])")
+MAX_LEARNER_POWER = 10
+MAX_LEARNER_POWER_DEPTH = 2
+MAX_LEARNER_DIGITS = 20
+
+
+def _check_learner_cost(line: str, problem: str) -> None:
+    """Reject input Maxima can make arbitrarily expensive (huge powers, factorials, bignums).
+
+    Only `^N` / `^(N)` with N in 0..10 is allowed, powers of powers nest at most
+    MAX_LEARNER_POWER_DEPTH deep, and numbers have at most MAX_LEARNER_DIGITS digits.
+    The teacher problem is exempt: its own allowlist already bounded it."""
+    if line.replace(" ", "") == problem.replace(" ", ""):
+        return
+    error = StackStudentInputError("STACK answer is too expensive to check")
+    if "!" in line or "**" in line or re.search(r"\d{%d}" % (MAX_LEARNER_DIGITS + 1), line):
+        raise error
+    groups, after_group, i = [0], 0, 0  # max power depth per open paren; depth of a just-closed group
+    while i < len(line):
+        char = line[i]
+        if char == "(":
+            groups.append(0)
+        elif char == ")":
+            after_group = groups.pop() if len(groups) > 1 else 0
+            groups[-1] = max(groups[-1], after_group)
+            i += 1
+            continue
+        elif char == "^":
+            match = _EXPONENT.match(line, i + 1)
+            if not match or int(match[1] or match[2]) > MAX_LEARNER_POWER or re.match(r"\s*\^", line[match.end():]):
+                raise error
+            depth = after_group + 1
+            if depth > MAX_LEARNER_POWER_DEPTH:
+                raise error
+            groups[-1] = max(groups[-1], depth)
+            i = match.end()
+            after_group = 0
+            continue
+        if char != " ":
+            after_group = 0
+        i += 1
+
+
 def _validate_step_lines(problem: str, steps, *, allow_empty: bool = False) -> tuple[str, ...]:
     _validate_line(problem, problem=True)
     if not isinstance(steps, list):
@@ -263,6 +306,8 @@ def _validate_step_lines(problem: str, steps, *, allow_empty: bool = False) -> t
     if not steps or len(steps) > MAX_STACK_STEPS:
         raise StackStudentInputError("STACK submissions must contain between 1 and 50 lines")
     lines = tuple(_validate_line(step) for step in steps)
+    for line in lines:
+        _check_learner_cost(line, problem)
     answer_size = len(problem) + sum(len(line) for line in lines) + len(lines)
     if answer_size > MAX_STACK_ANSWER_CHARS:
         raise StackStudentInputError("STACK answer is too large")
@@ -513,6 +558,8 @@ def _live_lines(problem: str, previous: str, current: str) -> tuple[str, ...]:
     prior = previous.split("\n")
     prior = [_validate_line(line) for line in prior]
     current = _validate_line(current)
+    for line in (*prior, current):
+        _check_learner_cost(line, problem)
     same_problem = prior[0].replace(" ", "") == problem.replace(" ", "")
     lines = tuple((*prior[1:], current) if same_problem else (*prior, current))
     if len(lines) > MAX_STACK_STEPS:
