@@ -138,3 +138,67 @@ async def test_skippable_rows_do_not_starve_a_real_deferred_row(
     assert done == 1
     await db.refresh(sub)
     assert sub.submission_status == AssignmentUserSubmissionStatus.GRADED
+
+
+async def _bad_and_good(db, org, course, chapter, activity, regular_user):
+    """An older submission STACK always chokes on, and a newer good one."""
+    bad_assignment, bad = await _create_stack_submission(db, org, course, chapter, activity, regular_user)
+    ts = (await db.execute(select(AssignmentTaskSubmission))).scalars().first()
+    ts.task_submission = {"steps": ["bad"]}
+    db.add(ts)
+    await db.commit()
+    _, good = await _create_stack_submission(db, org, course, chapter, activity, regular_user)
+    calls = []
+
+    async def grade(problem, steps):
+        calls.append(steps[0])
+        if steps[0] == "bad":
+            raise StackTechnicalError("timeout")
+        return StackCheck("valid", terminal=True)
+
+    return bad, good, ts, calls, _grader(side_effect=grade)
+
+
+async def test_row_that_keeps_failing_stops_blocking_the_queue(
+    db, org, course, chapter, activity, regular_user, monkeypatch
+):
+    import fakeredis
+
+    monkeypatch.setattr(sched, "BATCH_SIZE", 1)
+    redis = fakeredis.FakeRedis()
+    bad, good, ts, calls, grader = await _bad_and_good(db, org, course, chapter, activity, regular_user)
+    key = sched._attempts_key(bad.id)
+    with patch("src.core.redis.get_redis_client", return_value=redis), grader:
+        for _ in range(sched.MAX_ATTEMPTS):
+            assert (await _sweep(db))[0] == 0
+        await db.refresh(good)
+        assert good.submission_status == AssignmentUserSubmissionStatus.SUBMITTED
+        assert int(redis.get(key)) == sched.MAX_ATTEMPTS
+        assert 0 < redis.ttl(key) <= sched._ATTEMPTS_TTL_SECONDS
+
+        assert (await _sweep(db))[0] == 1  # the capped row is skipped, the good one gets the slot
+        await db.refresh(good)
+        await db.refresh(bad)
+        await db.refresh(ts)
+        assert good.submission_status == AssignmentUserSubmissionStatus.GRADED
+        assert redis.get(sched._attempts_key(good.id)) is None
+        assert bad.submission_status == AssignmentUserSubmissionStatus.SUBMITTED
+        assert ts.manually_graded is False
+        assert calls.count("bad") == sched.MAX_ATTEMPTS
+
+        redis.delete(key)  # counter expired: the row gets another round of tries
+        await _sweep(db)
+        assert calls.count("bad") == sched.MAX_ATTEMPTS + 1
+
+
+async def test_without_redis_a_failing_row_keeps_blocking_as_before(
+    db, org, course, chapter, activity, regular_user, monkeypatch
+):
+    monkeypatch.setattr(sched, "BATCH_SIZE", 1)
+    bad, good, _, calls, grader = await _bad_and_good(db, org, course, chapter, activity, regular_user)
+    with patch("src.core.redis.get_redis_client", return_value=None), grader:
+        for _ in range(sched.MAX_ATTEMPTS + 2):
+            assert (await _sweep(db))[0] == 0
+    await db.refresh(good)
+    assert good.submission_status == AssignmentUserSubmissionStatus.SUBMITTED
+    assert calls == ["bad"] * (sched.MAX_ATTEMPTS + 2)

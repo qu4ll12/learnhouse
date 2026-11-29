@@ -8,7 +8,11 @@ finalizes leaves the SUBMITTED set, and one that stays deferred is just retried.
 shortcut: BATCH_SIZE bounds regrade attempts, and rows still deferred each tick
 are re-attempted first, oldest first. So more than BATCH_SIZE rows stuck behind
 a long outage can starve newer ones until it ends; upgrade by tracking a
-last-attempt timestamp if that ever happens.
+last-attempt timestamp if that ever happens. Meanwhile a row that keeps failing
+(for instance input STACK cannot handle) is capped: after MAX_ATTEMPTS failed
+tries in 24 h (a Redis counter, no cap without Redis) it is skipped without
+using the batch and stays SUBMITTED for a teacher to grade by hand. It is
+never given 0, and gets MAX_ATTEMPTS more tries once the counter expires.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ INTERVAL_SECONDS = 10 * 60
 STARTUP_DELAY_SECONDS = 120
 BATCH_SIZE = 50
 PAGE_SIZE = 200
+MAX_ATTEMPTS = 6
+_ATTEMPTS_TTL_SECONDS = 24 * 3600
 _LOCK_TTL_SECONDS = 9 * 60
 
 _task: Optional[asyncio.Task] = None
@@ -48,6 +54,37 @@ async def _claim(key: str, ttl: int) -> bool:
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("Assignment regrade lock unavailable, running anyway: %s", exc)
         return True
+
+
+def _attempts_key(submission_id) -> str:
+    return f"learnhouse:assignments:regrade:attempts:{submission_id}"
+
+
+async def _redis(method: str, *args):
+    """One Redis call off the event loop; None when Redis is unavailable (no cap then)."""
+    try:
+        from src.core.redis import get_redis_client
+
+        client = get_redis_client()
+        if client is None:
+            return None
+        return await asyncio.to_thread(getattr(client, method), *args)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Assignment regrade attempt counter unavailable: %s", exc)
+        return None
+
+
+async def _record_failed_attempt(submission_id) -> None:
+    key = _attempts_key(submission_id)
+    count = await _redis("incrby", key, 1)
+    if count is None:
+        return
+    await _redis("expire", key, _ATTEMPTS_TTL_SECONDS)
+    if count == MAX_ATTEMPTS:
+        logger.warning(
+            "Assignment regrade: submission %s failed %s times, leaving it for manual grading",
+            submission_id, MAX_ATTEMPTS,
+        )
 
 
 async def run_once(db) -> int:
@@ -105,6 +142,7 @@ async def run_once(db) -> int:
         for submission_id in ids:
             if attempts >= BATCH_SIZE:
                 break
+            counted = False
             try:
                 submission = await db.get(AssignmentUserSubmission, submission_id)
                 assignment = await db.get(Assignment, submission.assignment_id)
@@ -134,7 +172,11 @@ async def run_once(db) -> int:
                 )).first()
                 if pending is None:
                     continue
+                used = await _redis("get", _attempts_key(submission_id))
+                if used is not None and int(used) >= MAX_ATTEMPTS:
+                    continue
                 attempts += 1
+                counted = True
                 result = await _apply_grade_and_finalize(
                     assignment=assignment,
                     course=course,
@@ -148,7 +190,9 @@ async def run_once(db) -> int:
                     notify_learner=True,
                 )
                 if result.get("finalized") is False:
+                    await _record_failed_attempt(submission_id)
                     continue
+                await _redis("delete", _attempts_key(submission_id))
                 done += 1
                 # Same follow-up as submit: the grade may complete the course and
                 # earn the certificate. No request exists here; the certificate
@@ -162,6 +206,8 @@ async def run_once(db) -> int:
             except Exception:
                 await db.rollback()
                 logger.exception("Assignment regrade failed for submission %s", submission_id)
+                if counted:
+                    await _record_failed_attempt(submission_id)
     return done
 
 
