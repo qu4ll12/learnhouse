@@ -261,7 +261,22 @@ của dự án.
 - Rate limit có thể lọt thêm khoảng 1 lượt mỗi tiến trình API khi nhiều
   request đến đúng cùng lúc (bộ giới hạn dùng chung có từ trước).
 - STACK ngừng lâu với trên 50 bài bị hoãn thì các bài mới hơn phải chờ đến
-  khi STACK hoạt động lại.
+  khi STACK hoạt động lại. Mỗi bài chỉ được thử lại tối đa 6 lần trong 24 giờ
+  (bộ đếm Redis); sau đó bài bị bỏ qua và nằm ở SUBMITTED cho giáo viên chấm
+  tay, không tự nhận 0. Không có Redis thì không có giới hạn này. Khi STACK
+  ngừng quá 1 giờ, các bài hoãn phải đợi bộ đếm hết hạn (24 giờ) mới được
+  chấm lại.
+- Dòng của học sinh chỉ được dùng tên `x, y, sqrt, abs, and, or` (không có
+  `%`); `^` chỉ nhận số mũ nguyên 0–10 (`^N` hoặc `^(N)`), lũy thừa lồng
+  nhau tối đa 2 tầng với tích số mũ ≤ 10; không có `!`, `**`, `^^`; số tối đa
+  20 chữ số. Vi phạm → `unsupported` (không gọi STACK, chấm 0). Vì vậy
+  `x^(-1)`, `x^(1/2)`, `pi`, `2e5` cũng bị từ chối. Dòng trùng đề được miễn.
+- Các giới hạn trên không chặn được mọi đầu vào nặng: tích của nhiều thừa số
+  (ví dụ khoảng 120 thừa số `(x+1)*(x+2)*…`, hoặc khoảng 80 thừa số `(x+i)^2`)
+  vẫn làm STACK quá 8 giây. `check_step` khi đó trả `check_failed` (có rate
+  limit và semaphore); bài nộp bị hoãn và chỉ thử lại tối đa 6 lần như trên.
+- Bản nháp chấm AI tạo trước 2026-11-29 vẫn ghi MATH_STEPS là `scored_by: ai`;
+  chấp nhận bản nháp đó vẫn đánh dấu `manually_graded`.
 - Đổi cấu hình chấm điểm của bài tập sẽ chấm lại mọi bài qua STACK ngay trong
   request của giáo viên; với lớp đông, request này có thể chậm.
 - Mới dịch tiếng Việt, tiếng Anh và tiếng Ả Rập; các ngôn ngữ khác hiện tiếng Anh.
@@ -330,3 +345,24 @@ của dự án.
 4. *Hiển thị KaTeX* cho đề và các bước (cả đề bậc nhất).
 5. *Bàn phím toán* trên thiết bị cảm ứng, nhãn *hoặc*/*và* dịch vi/en/ar.
 6. *Lời hướng dẫn* mới cho học sinh (vi/en/ar).
+
+**2026-11-29: sửa các lỗi từ review**
+
+1. *`x=inf` được điểm tối đa (commit `989790913`).* Maxima coi `inf`/`minf`
+   là hằng số nên `grade_stack_steps('2*x+3=7',['x=inf'])` trả
+   `(valid, terminal=True)`. Nay dòng của học sinh chỉ được dùng tên
+   `x, y, sqrt, abs, and, or` và không có `%` → `unsupported`; vị từ `rc(e)`
+   thêm `freeof(inf/minf/infinity/und/ind)`, nên chỉ riêng lớp này cũng cho
+   `x=inf` là chưa xong.
+2. *Đầu vào nặng bị coi là STACK lỗi (commit `884b0f535`, `bc3cfa4ad`,
+   `bd7f1e62b`).* `x=2^(2^30)` (STACK 500), `x=9^9^9`, `x=9999!`,
+   `x=9**99999999`, `((x+x+x+x+x+x+x+x+1)^10)^10=1` (quá 8 giây) làm bài
+   nộp kẹt ở SUBMITTED. Nay các dòng này bị chặn trước khi gọi STACK
+   (`unsupported`, mục 11). Job chấm lại có giới hạn 6 lần mỗi bài trong
+   24 giờ (Redis); quá giới hạn thì bài bị bỏ qua, không chiếm lượt của bài
+   khác và để giáo viên chấm tay.
+3. *Chấm AI ghi đè MATH_STEPS (commit `3a7d187be`).* MATH_STEPS nay nằm trong
+   `CHECKER_SCORED_TYPES`: điểm lấy từ STACK, không đặt `manually_graded`.
+   Khi STACK không chấm được, lượt chấm AI trả 503 trước khi trừ credit và
+   gọi model, ghi một dòng FAILED; không ghi điểm 0. `_apply` bỏ qua dòng
+   không có điểm.
