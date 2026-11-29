@@ -82,6 +82,7 @@ async def test_file_item_source_and_billing():
 
 async def test_ai_scored_rules():
     assert not mat.TaskMaterial(task=_task(T.QUIZ), submission=None).ai_scored
+    assert not mat.TaskMaterial(task=_task(T.MATH_STEPS), submission=None).ai_scored
     assert mat.TaskMaterial(task=_task(T.SHORT_ANSWER), submission=None).ai_scored
     code_tests = _task(T.CODE, contents={"test_cases": [{}]})
     assert not mat.TaskMaterial(task=code_tests, submission=None, checker_score=50).ai_scored
@@ -313,5 +314,9 @@ async def test_normalize():
     m.tasks[0].submission = None
     m.tasks[2].submission = None
     m.tasks[1].checker_score = None
+    assert m.tasks[1].checker_unavailable
+    with pytest.raises(ValueError):  # a checker with no answer is never turned into a 0
+        grader.normalize(AIGradeOutput(tasks=[]), m)
+    m.tasks[1].submission = None
     rows = grader.normalize(AIGradeOutput(tasks=[]), m)
     assert all(r["feedback"] == "" for r in rows) and rows[1]["score"] == 0

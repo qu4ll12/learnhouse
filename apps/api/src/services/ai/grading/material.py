@@ -56,6 +56,7 @@ CHECKER_SCORED_TYPES = frozenset(
         AssignmentTaskTypeEnum.QUIZ,
         AssignmentTaskTypeEnum.FORM,
         AssignmentTaskTypeEnum.NUMBER_ANSWER,
+        AssignmentTaskTypeEnum.MATH_STEPS,
     }
 )
 
@@ -137,6 +138,12 @@ class TaskMaterial:
     @property
     def submitted(self) -> bool:
         return self.submission is not None
+
+    @property
+    def checker_unavailable(self) -> bool:
+        """A handed-in task only the checker may score, whose checker gave no answer
+        (STACK down or misconfigured). It must never be turned into a 0."""
+        return self.submitted and not self.ai_scored and self.checker_score is None
 
     @property
     def ai_scored(self) -> bool:

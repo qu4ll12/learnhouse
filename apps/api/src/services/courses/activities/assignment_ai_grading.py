@@ -262,6 +262,14 @@ async def _grade_one(
             work_dir=work_dir,
             native_pdf=_native_pdf(),
         )
+        if any(tm.checker_unavailable for tm in material.tasks):
+            # Before reserving credits or calling the model: the checker owns that score,
+            # so wait for it instead of letting the model (or a 0) decide.
+            detail = "The automatic checker is unavailable right now. Please try again later."
+            await _record_failure(
+                db, ctx, user_sub, mode=mode, error=detail, sources=material.sources(), triggered_by=triggered_by,
+            )
+            raise HTTPException(status_code=503, detail=detail)
         cost = mat.credit_cost(material)
         try:
             meter = await metering.start(
@@ -352,7 +360,8 @@ async def _apply(
             # AI-scored tasks are flagged like a teacher's grade so the
             # aggregate pass does not re-verify them back to an exact match;
             # checker tasks keep the checker's score (re-verified as usual).
-            ts.grade = int(item.get("score") or 0)
+            if item.get("score") is not None:  # no score: leave the task's grade alone
+                ts.grade = int(item["score"])
             if item.get("scored_by") == "ai":
                 ts.manually_graded = True
             if item.get("feedback"):

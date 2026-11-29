@@ -579,6 +579,99 @@ async def test_reject_drops_the_ai_row(
     assert await _row(db, assignment, regular_user.id) is None
 
 
+# ── MATH_STEPS: STACK scores it, never the model ─────────────────────────────
+
+
+async def _math_steps_task(db, assignment, org, course, chapter, activity, learner):
+    now = str(datetime.now())
+    task = AssignmentTask(
+        id=22, title="Quadratic", description="Solve", hint="", assignment_type=AssignmentTaskTypeEnum.MATH_STEPS,
+        contents={"equation": "x^2-5*x+6=0", "checker_version": "stack_v1", "stack_coefficients": [1, -5, 6]},
+        max_grade_value=100, assignment_id=assignment.id, org_id=org.id, course_id=course.id, chapter_id=chapter.id,
+        activity_id=activity.id, assignment_task_uuid="assignmenttask_math", order=2,
+        creation_date=now, update_date=now,
+    )
+    db.add(task)
+    await db.commit()
+    ts = AssignmentTaskSubmission(
+        assignment_task_submission_uuid="ats_math", task_submission={"steps": ["(x-2)*(x-3)=0", "x=2 or x=3"]},
+        grade=55, task_submission_grade_feedback="", assignment_type=AssignmentTaskTypeEnum.MATH_STEPS,
+        user_id=learner.id, activity_id=activity.id, course_id=course.id, chapter_id=chapter.id,
+        assignment_task_id=task.id, creation_date=now, update_date=now,
+    )
+    db.add(ts)
+    await db.commit()
+    return ts
+
+
+def _stack(**kw):
+    return patch(f"{_ASSIGN}.grade_stack_steps", new_callable=AsyncMock, **kw)
+
+
+@pytest.mark.parametrize("status,terminal,expected", [("valid", True, 100), ("invalid", False, 0)])
+async def test_math_steps_score_is_the_checkers_not_the_models(
+    db, mock_request, admin_user, regular_user, org, course, chapter, activity, assignment, assignment_task,
+    user_submission, task_submission, ai, status, terminal, expected
+):
+    from src.services.courses.activities.math_steps.stack_v1 import StackCheck
+
+    math_ts = await _math_steps_task(db, assignment, org, course, chapter, activity, regular_user)
+    await _set_mode(db, assignment, AIGradingModeEnum.AUTO)
+    # The model tries to give the opposite of what STACK says.
+    ai.grade.return_value = _output(extra=[AITaskGrade(task_id="assignmenttask_math", score=100 - expected, feedback="Steps")])
+    with _stack(return_value=StackCheck(status, terminal)):
+        read = await _run(db, mock_request, admin_user, regular_user.id)
+    math_row = next(t for t in read.tasks if t["assignment_task_uuid"] == "assignmenttask_math")
+    assert (math_row["score"], math_row["scored_by"]) == (expected, "checker")
+    await db.refresh(math_ts)
+    assert math_ts.grade == expected and not math_ts.manually_graded
+
+
+@pytest.mark.parametrize("mode", [AIGradingModeEnum.AUTO, AIGradingModeEnum.SUGGEST])
+async def test_math_steps_checker_down_fails_before_the_model_and_writes_no_zero(
+    db, mock_request, admin_user, regular_user, org, course, chapter, activity, assignment, assignment_task,
+    user_submission, task_submission, ai, mode
+):
+    from src.services.courses.activities.math_steps.stack_v1 import StackTechnicalError
+
+    math_ts = await _math_steps_task(db, assignment, org, course, chapter, activity, regular_user)
+    await _set_mode(db, assignment, mode)
+    with _stack(side_effect=StackTechnicalError("down")):
+        with pytest.raises(HTTPException) as exc:
+            await _run(db, mock_request, admin_user, regular_user.id)
+    assert exc.value.status_code == 503
+    ai.reserve.assert_not_called()
+    ai.grade.assert_not_called()
+    row = await _row(db, assignment, regular_user.id)
+    assert row.status == "FAILED" and "checker" in row.error
+    for ts in (math_ts, task_submission):
+        await db.refresh(ts)
+        assert not ts.manually_graded
+    assert math_ts.grade == 55 and task_submission.grade == 100
+    await db.refresh(user_submission)
+    assert user_submission.submission_status == AssignmentUserSubmissionStatus.SUBMITTED
+
+
+async def test_accept_never_writes_zero_for_a_checker_row_without_a_score(
+    db, mock_request, admin_user, regular_user, org, course, chapter, activity, assignment, assignment_task,
+    user_submission, task_submission, ai
+):
+    from src.services.courses.activities.math_steps.stack_v1 import StackCheck, StackTechnicalError
+
+    math_ts = await _math_steps_task(db, assignment, org, course, chapter, activity, regular_user)
+    with _stack(return_value=StackCheck("valid", True)):
+        await _run(db, mock_request, admin_user, regular_user.id)
+    row = await _row(db, assignment, regular_user.id)
+    row.tasks = [{**t, "score": None} if t["scored_by"] == "checker" else t for t in row.tasks]
+    db.add(row)
+    await db.commit()
+    with _stack(side_effect=StackTechnicalError("down")), pytest.raises(HTTPException) as exc:
+        await svc.accept_ai_grade(mock_request, "assignment_test", regular_user.id, None, admin_user, db)
+    assert exc.value.status_code == 503  # finalize refuses to guess while STACK is down
+    await db.refresh(math_ts)
+    assert math_ts.grade == 55 and not math_ts.manually_graded
+
+
 @pytest.fixture(autouse=True)
 def _ai_credit_store(ai_credit_spy):
     """Fake credit store + usage ledger for metered AI charges (conftest)."""

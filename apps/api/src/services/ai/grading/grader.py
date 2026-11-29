@@ -165,8 +165,10 @@ def normalize(output: AIGradeOutput, material: Material) -> list[dict]:
         g = by_id.get(tm.uuid)
         if not tm.submitted:
             score = 0
+        elif tm.checker_unavailable:
+            raise ValueError(f"the checker gave no score for task {tm.uuid}")
         elif not tm.ai_scored:
-            score = int(tm.checker_score or 0)
+            score = int(tm.checker_score)
         elif g is None:
             raise ValueError(f"the model did not grade task {tm.uuid}")
         else:
