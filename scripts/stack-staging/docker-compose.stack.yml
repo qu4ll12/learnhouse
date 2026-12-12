@@ -1,0 +1,67 @@
+# STACK (stackapi) + Maxima (goemaxima) for the MATH_STEPS staging.
+#
+#   docker compose -f scripts/stack-staging/docker-compose.stack.yml up -d
+#   docker compose -f scripts/stack-staging/docker-compose.stack.yml ps      # wait for "healthy"
+#
+# Point the API at it:  STACK_API_URL=http://<host-or-service>:<STACK_PORT>/grade
+#
+# SECURITY: STACK /grade has no auth and runs Maxima code. The API must reach it
+# over a PRIVATE network only (same compose network, VPC, k8s ClusterIP).
+# STACK_BIND defaults to loopback; set it to a private interface address if the
+# API is on another host. Never bind it to 0.0.0.0 on a public interface.
+#
+# Two STACK instances: `-p stack2` and a different STACK_PORT give a second,
+# independent stack+maxima pair, e.g.
+#   STACK_PORT=3081 docker compose -p stack2 -f scripts/stack-staging/docker-compose.stack.yml up -d
+# BUT the API reads a single STACK_API_URL, so 2 instances only help if a load
+# balancer (nginx upstream, k8s Service over 2 replicas) sits in front and the
+# API points at it. `up --scale stack=2` does NOT work with a fixed host port;
+# in k8s, scale the Deployment instead. Each instance keeps its own maxima.
+#
+# Images are linux/amd64 only (emulated, slow, on Apple Silicon).
+
+services:
+  maxima:
+    image: mathinstitut/goemaxima:2026062900-latest
+    platform: linux/amd64
+    restart: unless-stopped
+    tmpfs: ["/tmp"]
+    cap_add: [SETGID, SETUID]
+    cap_drop: [ALL]
+    read_only: true
+    environment:
+      GOEMAXIMA_QUEUE_LEN: ${GOEMAXIMA_QUEUE_LEN:-32}
+    # Same check the image ships with, restated so it survives image changes.
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/goemaxima?health=1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "${MAXIMA_CPUS:-2}"
+          memory: ${MAXIMA_MEM:-2g}
+
+  stack:
+    image: stackmaths/stackapi:2026062900-latest
+    platform: linux/amd64
+    restart: unless-stopped
+    depends_on:
+      maxima:
+        condition: service_healthy
+    ports:
+      - "${STACK_BIND:-127.0.0.1}:${STACK_PORT:-3080}:80"
+    # stackapi has no healthcheck of its own; sample.php answers 200 (/ is a 301).
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost/sample.php"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "${STACK_CPUS:-1}"
+          memory: ${STACK_MEM:-1g}
